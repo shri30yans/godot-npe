@@ -34,6 +34,9 @@
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/effects/npe_cluster_lod.h"
+#include "servers/rendering/renderer_rd/effects/npe_mm_cull.h"
+#include "servers/rendering/renderer_rd/effects/npe_mm_lod.h"
 #include "servers/rendering/renderer_rd/shaders/skeleton.glsl.gen.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/mesh_storage.h"
@@ -253,9 +256,17 @@ private:
 		uint32_t previous_data_cache_dirty_region_count = 0;
 
 		RID buffer; //storage buffer
+		RID culled_buffer; // NPE: compacted copy written by the GPU culler (indirect multimeshes only)
 		RID uniform_set_3d;
 		RID uniform_set_2d;
 		RID command_buffer; //used if indirect setting is used
+		RID npe_keep_buffer; // NPE: keep-alive stamps for the Hi-Z cull (rendering/npe/gpu_cull_hiz_keep_frames), created on first cull
+		// NPE: two-phase Hi-Z buffers (rendering/npe/gpu_cull_hiz_two_phase). Created on the first phase-1 cull that records
+		// rejects; freed when the instance count or the mesh changes (see _npe_phase2_free).
+		RendererRD::NpeMultimeshCull::TwoPhase npe_p2;
+		RID npe_p2_uniform_set; // instance uniform set over npe_p2.culled2
+		uint64_t npe_reject_frame = UINT64_MAX; // frame of the last phase-1 cull that recorded rejects
+		uint64_t npe_p2_frame = UINT64_MAX; // frame of the last phase-2 dispatch
 
 		bool dirty = false;
 		MultiMesh *dirty_list = nullptr;
@@ -694,6 +705,55 @@ public:
 	bool _multimesh_uses_motion_vectors_offsets(RID p_multimesh);
 	bool _multimesh_uses_motion_vectors(RID p_multimesh);
 
+	// NPE: GPU frustum culling for indirect multimeshes. Call outside render passes.
+	bool npe_gpu_cull = false;
+	bool npe_gpu_cull_hiz = false; // rendering/npe/gpu_cull_hiz: previous-frame Hi-Z occlusion in the cull pass
+	int npe_hiz_keep_frames = 0; // rendering/npe/gpu_cull_hiz_keep_frames: an instance that passed Hi-Z in the last N frames stays drawn (0 = off)
+	bool npe_gpu_cull_hiz_two_phase = false; // rendering/npe/gpu_cull_hiz_two_phase: phase 2 re-tests Hi-Z rejects after a mid-frame pyramid
+	bool npe_gpu_cull_hiz_two_phase_log = false; // rendering/npe/gpu_cull_hiz_two_phase_log: print per-frame counts (reads GPU buffers back, debug only)
+	RendererRD::NpeMultimeshCull *npe_cull = nullptr;
+	RendererRD::NpeMultimeshCull *npe_get_cull(); // creates the cull pass on first use
+	void multimesh_gpu_cull(RID p_multimesh, const Plane *p_planes, float p_min_size_k = 0.0f, const RendererRD::NpeMultimeshCull::HiZInput *p_hiz = nullptr, bool p_two_phase = false);
+	// NPE two-phase Hi-Z: phase 2 after the mid-frame pyramid, and the draw of its survivors (phase-2 draw list only).
+	void multimesh_gpu_cull_phase2(RID p_multimesh);
+	bool multimesh_npe_phase2_ready(RID p_multimesh) const; // phase 2 ran for this multimesh in the current frame
+	RID multimesh_npe_phase2_command_buffer(RID p_multimesh) const;
+	RID multimesh_npe_phase2_uniform_set(RID p_multimesh, RID p_shader, uint32_t p_set);
+	void multimesh_npe_phase2_log(RID p_multimesh);
+	void _npe_phase2_ensure(MultiMesh *p_multimesh);
+	void _npe_phase2_free(MultiMesh *p_multimesh);
+
+	// NPE: GPU LOD groups (rendering/npe/gpu_lod, default off). A source multimesh holds all instances (its
+	// buffer is set, it is not drawn). Each level is an indirect multimesh with its own mesh, finest first,
+	// allocated with indirect on; the LOD split pass fills each level's culled buffer every frame.
+	// The levels are drawn as ordinary multimesh instances with identity transform and a custom AABB.
+	struct NpeLodGroup {
+		Vector<RID> levels;
+		float thresholds[RendererRD::NpeMultimeshLod::MAX_LEVELS - 1] = {};
+		float hysteresis = 0.0f;
+		Vector<float> level_error; // object-space geometric error per level (level 0 = 0), error-driven groups only
+		bool error_driven = false; // thresholds = rendering/npe/gpu_lod_error_px * radius / level_error[j+1]
+		RID state; // count + 8 uints, see npe_mm_lod.glsl
+		uint32_t state_count = 0; // instance count the state buffer was built for
+	};
+	bool npe_gpu_lod = false;
+	float npe_gpu_lod_error_px = 1.0f; // rendering/npe/gpu_lod_error_px: tolerance of error-driven selection, in pixels
+	HashMap<RID, NpeLodGroup> npe_lod_groups;
+	RendererRD::NpeMultimeshLod *npe_lod = nullptr;
+	RendererRD::NpeMultimeshLod *npe_get_lod(); // creates the split pass on first use
+	void npe_lod_update(const Plane *p_planes, const Vector3 &p_cam_pos, const Vector3 &p_cam_fwd, float p_pixel_scale, bool p_orthogonal);
+	virtual void multimesh_set_npe_lod(RID p_multimesh, const TypedArray<RID> &p_levels, const PackedFloat32Array &p_thresholds_px, float p_hysteresis) override;
+	virtual void multimesh_set_npe_lod_error(RID p_multimesh, const PackedFloat32Array &p_level_error) override;
+	virtual RID multimesh_get_npe_lod_state_rd_rid(RID p_multimesh) const override;
+
+	// NPE: GPU cluster-DAG LOD (rendering/npe/gpu_cluster_lod, default off). A mesh with a DAG is cut per instance in
+	// the Mobile forward pass (see npe_cluster_lod.h). rendering/npe/gpu_cluster_lod_error_px is the tolerance.
+	bool npe_gpu_cluster_lod = false;
+	float npe_gpu_cluster_lod_error_px = 1.0f;
+	RendererRD::NpeClusterLod *npe_cluster = nullptr;
+	RendererRD::NpeClusterLod *npe_get_cluster(); // creates the cut pass on first use
+	virtual void mesh_set_npe_cluster_dag(RID p_mesh, const PackedFloat32Array &p_clusters, const PackedInt32Array &p_indices) override;
+
 	_FORCE_INLINE_ bool multimesh_uses_indirect(RID p_multimesh) const {
 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 		ERR_FAIL_NULL_V(multimesh, false);
@@ -740,7 +800,7 @@ public:
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 			u.binding = 0;
-			u.append_id(multimesh->buffer);
+			u.append_id(multimesh->culled_buffer.is_valid() ? multimesh->culled_buffer : multimesh->buffer);
 			uniforms.push_back(u);
 			multimesh->uniform_set_3d = RD::get_singleton()->uniform_set_create(uniforms, p_shader, p_set);
 		}

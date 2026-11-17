@@ -34,9 +34,88 @@
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
 #include "scene/resources/bit_map.h"
+#include "core/config/project_settings.h"
+#include "core/object/callable_mp.h"
+#include "core/object/worker_thread_pool.h"
+#include "servers/rendering/npe_texture_usage.h"
 #include "servers/rendering/rendering_server.h"
 
-Error CompressedTexture2D::_load_data(const String &p_path, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit, int p_size_limit) {
+// NPE: load only the mip chain whose largest level fits p_max_size (DATA_FORMAT_IMAGE, mips stored largest first).
+static Ref<Image> _npe_load_low_image(Ref<FileAccess> f, int p_max_size, bool &r_low) {
+	r_low = false;
+	uint64_t pos = f->get_position();
+	uint32_t data_format = f->get_32();
+	uint32_t w = f->get_16();
+	uint32_t h = f->get_16();
+	uint32_t mipmaps = f->get_32();
+	Image::Format format = Image::Format(f->get_32());
+	if (data_format != CompressedTexture2D::DATA_FORMAT_IMAGE || mipmaps == 0 || (int(w) <= p_max_size && int(h) <= p_max_size)) {
+		f->seek(pos);
+		return Ref<Image>();
+	}
+	uint32_t k = 0;
+	while (k < mipmaps && (int(MAX(w >> k, 1u)) > p_max_size || int(MAX(h >> k, 1u)) > p_max_size)) {
+		k++;
+	}
+	int tw, th;
+	int ofs = Image::get_image_mipmap_offset_and_dimensions(w, h, format, k, tw, th);
+	int size = Image::get_image_data_size(w, h, format, true);
+	f->seek(f->get_position() + ofs);
+	Vector<uint8_t> data;
+	data.resize(size - ofs);
+	f->get_buffer(data.ptrw(), data.size());
+	r_low = true;
+	return Image::create_from_data(tw, th, (mipmaps - k) > 0, format, data);
+}
+
+void CompressedTexture2D::_npe_upgrade_task(void *p_ud) {
+	NpeUpgrade *u = static_cast<NpeUpgrade *>(p_ud);
+	Ref<Image> image;
+	image.instantiate();
+	bool r3d, rn, rr;
+	int ml, lw, lh;
+	bool low = false;
+	Error err = u->tex->_load_data(u->path, lw, lh, image, r3d, rn, rr, ml, 0, u->max_size, &low);
+	// A null image still reaches the main thread so that a pending usage-driven upgrade is released.
+	callable_mp(u->tex.ptr(), &CompressedTexture2D::_npe_apply_upgrade).call_deferred(err == OK ? image : Ref<Image>());
+	memdelete(u);
+}
+
+void CompressedTexture2D::_npe_apply_upgrade(Ref<Image> p_image) {
+	if (texture.is_valid() && p_image.is_valid() && !p_image->is_empty()) {
+		RID new_texture = RS::get_singleton()->texture_2d_create(p_image);
+		RS::get_singleton()->texture_replace(texture, new_texture);
+		if (w || h) {
+			RS::get_singleton()->texture_set_size_override(texture, w, h);
+		}
+		format = p_image->get_format();
+		npe_resident_size = MAX(p_image->get_width(), p_image->get_height());
+		NpeTextureUsage::finish_upgrade(texture, npe_resident_size);
+	} else {
+		NpeTextureUsage::finish_upgrade(texture, 0);
+	}
+}
+
+void CompressedTexture2D::_npe_request_upgrade(int p_desired) {
+	static const int npe_max = GLOBAL_DEF("rendering/npe/texture_streaming/max_size", 0);
+	const int full = MAX(w, h);
+	int target = int(Math::next_power_of_2(uint32_t(MAX(p_desired, 1))));
+	target = MIN(target, full);
+	if (npe_max > 0) {
+		target = MIN(target, npe_max); // Resident-size budget.
+	}
+	if (!texture.is_valid() || path_to_file.is_empty() || target <= npe_resident_size) {
+		NpeTextureUsage::finish_upgrade(texture, 0);
+		return;
+	}
+	NpeUpgrade *u = memnew(NpeUpgrade);
+	u->tex = Ref<CompressedTexture2D>(this);
+	u->path = path_to_file;
+	u->max_size = target;
+	WorkerThreadPool::get_singleton()->add_native_task(&CompressedTexture2D::_npe_upgrade_task, u, false, "NPE texture usage upgrade");
+}
+
+Error CompressedTexture2D::_load_data(const String &p_path, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit, int p_size_limit, int p_npe_size, bool *r_npe_low) {
 	alpha_cache.unref();
 
 	ERR_FAIL_COND_V(image.is_null(), ERR_INVALID_PARAMETER);
@@ -83,6 +162,17 @@ Error CompressedTexture2D::_load_data(const String &p_path, int &r_width, int &r
 		p_size_limit = 0;
 	}
 
+	if (p_npe_size > 0) {
+		bool low = false;
+		Ref<Image> low_image = _npe_load_low_image(f, p_npe_size, low);
+		if (low && low_image.is_valid() && !low_image->is_empty()) {
+			image = low_image;
+			if (r_npe_low) {
+				*r_npe_low = true;
+			}
+			return OK;
+		}
+	}
 	image = load_image_from_file(f, p_size_limit);
 
 	if (image.is_null() || image->is_empty()) {
@@ -139,9 +229,25 @@ Error CompressedTexture2D::load(const String &p_path) {
 	bool request_roughness;
 	int mipmap_limit;
 
-	Error err = _load_data(p_path, lw, lh, image, request_3d, request_normal, request_roughness, mipmap_limit);
+	// NPE: progressive loading / resident-size budget (0 = disabled).
+	static const int npe_start = GLOBAL_DEF("rendering/npe/texture_streaming/start_size", 0);
+	static const int npe_max = GLOBAL_DEF("rendering/npe/texture_streaming/max_size", 0);
+	// Usage-driven: the texture is loaded at its start size and upgraded only when visible geometry needs more texels.
+	static const bool npe_usage = GLOBAL_DEF("rendering/npe/texture_streaming/usage_driven", false);
+	static const int npe_usage_start = 128;
+	bool npe_low = false;
+	int npe_low_size = npe_usage ? (npe_start > 0 ? npe_start : npe_usage_start) : (npe_start > 0 ? npe_start : npe_max);
+	Error err = _load_data(p_path, lw, lh, image, request_3d, request_normal, request_roughness, mipmap_limit, 0, npe_low_size, &npe_low);
 	if (err) {
 		return err;
+	}
+	if (npe_low && !npe_usage && npe_start > 0 && npe_max != npe_start) {
+		// Upgrade later on a worker thread (to the budget cap, or the full chain when no cap is set).
+		NpeUpgrade *u = memnew(NpeUpgrade);
+		u->tex = Ref<CompressedTexture2D>(this);
+		u->path = p_path;
+		u->max_size = npe_max;
+		WorkerThreadPool::get_singleton()->add_native_task(&CompressedTexture2D::_npe_upgrade_task, u, false, "NPE texture upgrade");
 	}
 
 	if (texture.is_valid()) {
@@ -158,6 +264,12 @@ Error CompressedTexture2D::load(const String &p_path) {
 	h = lh;
 	path_to_file = p_path;
 	format = image->get_format();
+	npe_resident_size = MAX(image->get_width(), image->get_height());
+	if (npe_usage && npe_low) {
+		NpeTextureUsage::register_texture(texture, callable_mp(this, &CompressedTexture2D::_npe_request_upgrade), MAX(lw, lh), npe_resident_size);
+	} else if (texture.is_valid()) {
+		NpeTextureUsage::unregister_texture(texture);
+	}
 
 	if (get_path().is_empty()) {
 		//temporarily set path if no path set for resource, helps find errors
@@ -461,6 +573,7 @@ void CompressedTexture2D::_bind_methods() {
 
 CompressedTexture2D::~CompressedTexture2D() {
 	if (texture.is_valid()) {
+		NpeTextureUsage::unregister_texture(texture);
 		ERR_FAIL_NULL(RenderingServer::get_singleton());
 		RS::get_singleton()->free_rid(texture);
 	}

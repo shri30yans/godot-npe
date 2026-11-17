@@ -8,7 +8,7 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0) uniform sampler2D depth_buffer;
-layout(rg16f, set = 0, binding = 1) uniform restrict writeonly image2D velocity_buffer;
+layout(rg16f, set = 0, binding = 1) uniform restrict image2D velocity_buffer;
 
 layout(push_constant, std430) uniform Params {
 	highp mat4 reprojection_matrix;
@@ -28,5 +28,12 @@ void main() {
 	float depth = texelFetch(depth_buffer, pos, 0).x;
 	vec2 uv = (vec2(pos) + 0.5f) / params.resolution;
 	vec2 velocity = derive_motion_vector(uv, depth, params.reprojection_matrix);
+	if (params.pad[0] != 0u) {
+		// NPE: preserve per-object velocity already written by the motion pass.
+		vec2 existing = imageLoad(velocity_buffer, pos).xy;
+		if (dot(existing, existing) > 1e-12) {
+			return;
+		}
+	}
 	imageStore(velocity_buffer, pos, vec4(velocity, 0.0f, 0.0f));
 }

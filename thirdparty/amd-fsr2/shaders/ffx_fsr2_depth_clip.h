@@ -145,6 +145,13 @@ FfxFloat32 ComputeTemporalMotionDivergence(FfxInt32x2 iPxPos)
     return fPxDistance > 1.0f ? ffxLerp(0.0f, 1.0f - ffxSaturate(length(fPrevMotionVector) / length(fMotionVector)), ffxSaturate(ffxPow(fPxDistance / 20.0f, 3.0f))) : 0;
 }
 
+#if FFX_FSR2_OPTION_SHADER_OPT_ULTRA_PERFORMANCE
+// Arm ASR ultra-performance branch: skip the 3x3 reactive/transparency gather, keep only motion divergence.
+void PreProcessReactiveMasks(FfxInt32x2 iPxLrPos, FfxFloat32 fMotionDivergence)
+{
+    StoreDilatedReactiveMasks(iPxLrPos, FfxFloat32x2(0.0f, fMotionDivergence));
+}
+#else
 void PreProcessReactiveMasks(FfxInt32x2 iPxLrPos, FfxFloat32 fMotionDivergence)
 {
     // Compensate for bilinear sampling in accumulation pass
@@ -202,6 +209,7 @@ void PreProcessReactiveMasks(FfxInt32x2 iPxLrPos, FfxFloat32 fMotionDivergence)
 
     StoreDilatedReactiveMasks(iPxLrPos, fReactiveFactor);
 }
+#endif
 
 FfxFloat32x3 ComputePreparedInputColor(FfxInt32x2 iPxLrPos)
 {

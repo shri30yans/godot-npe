@@ -30,6 +30,8 @@
 
 #include "fsr2.h"
 
+#include "core/config/project_settings.h"
+
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
@@ -529,6 +531,10 @@ FSR2Effect::FSR2Effect() {
 			"\n#define FFX_FSR2_OPTION_INVERTED_DEPTH 1\n"
 			"\n#define FFX_FSR2_OPTION_GODOT_REACTIVE_MASK_CLAMP 1\n"
 			"\n#define FFX_FSR2_OPTION_GODOT_DERIVE_INVALID_MOTION_VECTORS 1\n";
+	// NPE: Arm ASR "ultra performance" shader branches (partial port), off by default.
+	if (GLOBAL_DEF("rendering/npe/fsr2_asr_ultra_performance", false)) {
+		general_defines += "\n#define FFX_FSR2_OPTION_SHADER_OPT_ULTRA_PERFORMANCE 1\n";
+	}
 
 	Vector<String> modes_single;
 	modes_single.push_back("");

@@ -287,6 +287,14 @@ public:
 	virtual void multimesh_set_visible_instances(RID p_multimesh, int p_visible) = 0;
 	virtual int multimesh_get_visible_instances(RID p_multimesh) const = 0;
 
+	// NPE: GPU LOD group for a source multimesh (rendering/npe/gpu_lod). Levels are indirect multimeshes, finest first.
+	virtual void multimesh_set_npe_lod(RID p_multimesh, const TypedArray<RID> &p_levels, const PackedFloat32Array &p_thresholds_px, float p_hysteresis) = 0;
+	// Error-driven selection: object-space geometric error per level (level 0 = 0). Thresholds then come from rendering/npe/gpu_lod_error_px.
+	virtual void multimesh_set_npe_lod_error(RID p_multimesh, const PackedFloat32Array &p_level_error) = 0;
+	virtual RID multimesh_get_npe_lod_state_rd_rid(RID p_multimesh) const = 0;
+	// NPE: cluster-DAG LOD for a mesh (rendering/npe/gpu_cluster_lod). clusters: 17 floats per cluster; indices: triangle list over the mesh's surface 0 vertices.
+	virtual void mesh_set_npe_cluster_dag(RID p_mesh, const PackedFloat32Array &p_clusters, const PackedInt32Array &p_indices) = 0;
+
 	/* SKELETON API */
 
 	virtual RID skeleton_create() = 0;

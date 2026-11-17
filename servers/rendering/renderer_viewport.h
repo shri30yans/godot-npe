@@ -196,6 +196,46 @@ public:
 	Vector<Viewport *> sorted_active_viewports;
 	bool sorted_active_viewports_dirty = false;
 
+	// NPE: engine-side dynamic resolution (steers scaling_3d_scale of FSR2-mode viewports toward a frame-time target).
+	bool npe_dyn_enabled = false;
+	bool npe_dyn_loaded = false;
+	float npe_dyn_target_ms = 16.6f;
+	float npe_dyn_min_scale = 0.5f;
+	float npe_dyn_max_scale = 1.0f;
+	double npe_dyn_smooth_ms = 0.0;
+	uint64_t npe_dyn_last_us = 0;
+	int npe_dyn_cooldown = 0;
+	bool npe_dyn_log = false;
+	int npe_dyn_log_counter = 0;
+	float npe_dyn_scale = 1.0f;
+	// Adaptive controller (rendering/npe/dynamic_resolution/adaptive, default false): response probe + faster recovery.
+	enum {
+		NPE_DYN_PROBE_FRAMES = 6,
+		NPE_DYN_RING = 16,
+		NPE_DYN_BACKOFF_MAX = 5,
+	};
+	enum NpeDynProbeState {
+		NPE_DYN_PROBE_IDLE,
+		NPE_DYN_PROBE_SETTLE,
+		NPE_DYN_PROBE_MEASURE,
+	};
+	bool npe_dyn_adaptive = false;
+	uint64_t npe_dyn_frame_count = 0;
+	double npe_dyn_ring[NPE_DYN_RING] = {};
+	int npe_dyn_probe_state = NPE_DYN_PROBE_IDLE;
+	int npe_dyn_probe_wait = 0;
+	int npe_dyn_probe_n = 0;
+	double npe_dyn_probe_ms[NPE_DYN_PROBE_FRAMES] = {};
+	double npe_dyn_probe_t0 = 0.0;
+	float npe_dyn_probe_s0 = 1.0f;
+	float npe_dyn_probe_s1 = 1.0f;
+	int npe_dyn_backoff_level = 0;
+	int npe_dyn_fail_cooldown = 0;
+	uint64_t npe_dyn_last_up_frame = 0;
+	uint64_t npe_dyn_osc_until = 0;
+	float _npe_dynamic_resolution_adaptive(double p_frame_ms);
+	void _npe_dynamic_resolution();
+
 	int total_objects_drawn = 0;
 	int total_vertices_drawn = 0;
 	int total_draw_calls_used = 0;

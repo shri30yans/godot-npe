@@ -35,6 +35,7 @@
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
+#include "servers/rendering/npe_texture_usage.h"
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -526,6 +527,7 @@ void RendererSceneCull::scenario_add_viewport_visibility_mask(RID p_scenario, RI
 /* INSTANCING API */
 
 void RendererSceneCull::_instance_queue_update(Instance *p_instance, bool p_update_aabb, bool p_update_dependencies) const {
+	g_npe_shadow_epoch++;
 	if (p_update_aabb) {
 		p_instance->update_aabb = true;
 	}
@@ -1052,6 +1054,7 @@ void RendererSceneCull::instance_set_visible(RID p_instance, bool p_visible) {
 	}
 
 	instance->visible = p_visible;
+	g_npe_shadow_epoch++; // NPE: hiding or showing a caster changes directional shadows
 
 	if (p_visible) {
 		if (instance->scenario != nullptr) {
@@ -2780,7 +2783,9 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	// For now just cull on the first camera
 	RendererSceneOcclusionCull::get_singleton()->buffer_update(p_viewport, camera_data.main_transform, camera_data.main_projection, camera_data.is_orthogonal);
 
+	NpeTextureUsage::begin_camera(p_viewport_size);
 	_render_scene(&camera_data, p_render_buffers, environment, camera->attributes, compositor, camera->visible_layers, p_scenario, p_viewport, p_shadow_atlas, RID(), -1, p_screen_mesh_lod_threshold, p_window_output_max_value, true, r_render_info);
+	NpeTextureUsage::end_camera();
 #endif
 }
 
@@ -3233,6 +3238,9 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 
 					if (keep) {
 						cull_result.geometry_instances.push_back(idata.instance_geometry);
+						if (idata.instance->base_type == RSE::INSTANCE_MESH && NpeTextureUsage::is_active()) {
+							cull_result.npe_usage_instances.push_back(idata.instance);
+						}
 					}
 				}
 			}
@@ -3247,6 +3255,9 @@ void RendererSceneCull::_scene_cull(CullData &cull_data, InstanceCullResult &cul
 
 						if (((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) && idata.flags & InstanceData::FLAG_CAST_SHADOWS && (LAYER_CHECK & cull_data.cull->shadows[j].caster_mask)) {
 							cull_result.directional_shadows[j].cascade_geometry_instances[k].push_back(idata.instance_geometry);
+							if (idata.instance->mesh_instance.is_valid() || static_cast<InstanceGeometryData *>(idata.instance->base_data)->material_is_animated || idata.instance->base_type == RSE::INSTANCE_PARTICLES) {
+								g_npe_dynamic_caster_seen = true; // skinned / animated material / particles: shadow changes without an epoch bump
+							}
 							mesh_visible = true;
 						}
 					}
@@ -3453,6 +3464,32 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			_scene_cull(cull_data, scene_cull_result, cull_from, cull_to);
 		}
 
+		if (p_reflection_probe.is_null() && NpeTextureUsage::camera_active() && NpeTextureUsage::is_active()) {
+			// NPE: estimate the texel need of textures used by visible mesh instances (usage-driven streaming).
+			const Projection view_projection = p_camera_data->main_projection * Projection(p_camera_data->main_transform.affine_inverse());
+			const Vector2 viewport_px = NpeTextureUsage::camera_viewport_px();
+			Vector<RID> textures;
+			for (uint64_t i = 0; i < scene_cull_result.npe_usage_instances.size(); i++) {
+				Instance *inst = scene_cull_result.npe_usage_instances[i];
+				const float texels = NpeTextureUsage::projected_texels(inst->transformed_aabb, view_projection, viewport_px);
+				textures.clear();
+				if (inst->material_override.is_valid()) {
+					RSG::material_storage->material_get_texture_rids(inst->material_override, textures);
+				} else if (inst->base.is_valid()) {
+					const int surface_count = RSG::mesh_storage->mesh_get_surface_count(inst->base);
+					for (int s = 0; s < surface_count; s++) {
+						RID mat = (s < inst->materials.size() && inst->materials[s].is_valid()) ? inst->materials[s] : RSG::mesh_storage->mesh_surface_get_material(inst->base, s);
+						if (mat.is_valid()) {
+							RSG::material_storage->material_get_texture_rids(mat, textures);
+						}
+					}
+				}
+				for (const RID &tex : textures) {
+					NpeTextureUsage::mark(tex, texels);
+				}
+			}
+		}
+
 #ifdef DEBUG_CULL_TIME
 		static float time_avg = 0;
 		static uint32_t time_count = 0;
@@ -3477,12 +3514,53 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 		// Directional Shadows
 
+		// NPE: key over every directional (light, cascade) so a skipped set is exactly the set last rendered.
+		uint64_t npe_key = 0xcbf29ce484222325ULL;
+		bool npe_skip_dir = false;
+		bool npe_key_valid = false;
+		if (npe_cache_dir_shadows && cull.shadow_count > 0 && !g_npe_dynamic_caster_seen.load()) {
+			auto mix = [&](uint64_t v) { npe_key = (npe_key ^ v) * 0x100000001b3ULL; };
+			auto mixf = [&](float f) { uint32_t u; memcpy(&u, &f, 4); mix(u); };
+			mix(g_npe_shadow_epoch.load());
+			for (uint32_t i = 0; i < cull.shadow_count; i++) {
+				mix(cull.shadows[i].light_instance.get_id());
+				for (uint32_t j = 0; j < cull.shadows[i].cascade_count; j++) {
+					const Cull::Shadow::Cascade &c = cull.shadows[i].cascades[j];
+					mix(scene_cull_result.directional_shadows[i].cascade_geometry_instances[j].size());
+					for (int a = 0; a < 4; a++) {
+						for (int b = 0; b < 4; b++) {
+							mixf(c.projection.columns[a][b]);
+						}
+					}
+					for (int a = 0; a < 3; a++) {
+						for (int b = 0; b < 3; b++) {
+							mixf(c.transform.basis.rows[a][b]);
+						}
+						mixf(c.transform.origin[a]);
+					}
+					mixf(c.zfar);
+					mixf(c.bias_scale);
+					mixf(c.shadow_texel_size);
+				}
+			}
+			npe_key_valid = true;
+			npe_skip_dir = (npe_key == npe_dir_shadow_last_key);
+		}
+		if (npe_log_dir_shadows && cull.shadow_count > 0) {
+			print_line(vformat("NPE_SHADOW_CACHE frame=%d %s", (int)Engine::get_singleton()->get_frames_drawn(),
+					!npe_cache_dir_shadows ? "off" : !npe_key_valid ? "dynamic" : npe_skip_dir ? "skip" : "render"));
+		}
+		g_npe_dynamic_caster_seen = false;
+		if (!npe_skip_dir) {
+			npe_dir_shadow_last_key = 0; // set after we know all passes were queued
+		}
+		uint32_t npe_dir_start = max_shadows_used;
 		for (uint32_t i = 0; i < cull.shadow_count; i++) {
 			for (uint32_t j = 0; j < cull.shadows[i].cascade_count; j++) {
 				const Cull::Shadow::Cascade &c = cull.shadows[i].cascades[j];
 				//			print_line("shadow " + itos(i) + " cascade " + itos(j) + " elements: " + itos(c.cull_result.size()));
 				RSG::light_storage->light_instance_set_shadow_transform(cull.shadows[i].light_instance, c.projection, c.transform, c.zfar, c.split, j, c.shadow_texel_size, c.bias_scale, c.range_begin, c.uv_scale);
-				if (max_shadows_used == MAX_UPDATE_SHADOWS) {
+				if (max_shadows_used == MAX_UPDATE_SHADOWS || npe_skip_dir) {
 					continue;
 				}
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
@@ -3491,6 +3569,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				max_shadows_used++;
 			}
 		}
+		if (npe_key_valid && !npe_skip_dir && max_shadows_used < MAX_UPDATE_SHADOWS) {
+			npe_dir_shadow_last_key = npe_key; // everything was queued this frame: atlas will hold this set
+		}
+		(void)npe_dir_start;
 
 		// Positional Shadows
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
@@ -4364,6 +4446,8 @@ void RendererSceneCull::update_dirty_instances() const {
 }
 
 void RendererSceneCull::update() {
+	NpeTextureUsage::update(); // NPE: usage-driven texture upgrades (no-op unless textures registered).
+
 	//optimize bvhs
 
 	uint32_t rid_count = scenario_owner.get_rid_count();
@@ -4493,6 +4577,8 @@ void RendererSceneCull::set_physics_interpolation_enabled(bool p_enabled) {
 }
 
 RendererSceneCull::RendererSceneCull() {
+	npe_cache_dir_shadows = GLOBAL_DEF("rendering/npe/cache_directional_shadows", true);
+	npe_log_dir_shadows = GLOBAL_DEF("rendering/npe/log_shadow_cache", false);
 	render_pass = 1;
 	singleton = this;
 

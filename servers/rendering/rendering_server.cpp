@@ -2485,6 +2485,10 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("multimesh_instance_get_custom_data", "multimesh", "index"), &RenderingServer::multimesh_instance_get_custom_data);
 	ClassDB::bind_method(D_METHOD("multimesh_set_visible_instances", "multimesh", "visible"), &RenderingServer::multimesh_set_visible_instances);
 	ClassDB::bind_method(D_METHOD("multimesh_get_visible_instances", "multimesh"), &RenderingServer::multimesh_get_visible_instances);
+	ClassDB::bind_method(D_METHOD("multimesh_set_npe_lod", "multimesh", "levels", "thresholds_px", "hysteresis"), &RenderingServer::multimesh_set_npe_lod);
+	ClassDB::bind_method(D_METHOD("multimesh_set_npe_lod_error", "multimesh", "level_error"), &RenderingServer::multimesh_set_npe_lod_error);
+	ClassDB::bind_method(D_METHOD("mesh_set_npe_cluster_dag", "mesh", "clusters", "indices"), &RenderingServer::mesh_set_npe_cluster_dag);
+	ClassDB::bind_method(D_METHOD("multimesh_get_npe_lod_state_rd_rid", "multimesh"), &RenderingServer::multimesh_get_npe_lod_state_rd_rid);
 	ClassDB::bind_method(D_METHOD("multimesh_set_buffer", "multimesh", "buffer"), &RenderingServer::multimesh_set_buffer);
 	ClassDB::bind_method(D_METHOD("multimesh_get_command_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_command_buffer_rd_rid);
 	ClassDB::bind_method(D_METHOD("multimesh_get_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_buffer_rd_rid);

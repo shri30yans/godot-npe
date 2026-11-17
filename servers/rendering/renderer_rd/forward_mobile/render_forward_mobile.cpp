@@ -83,42 +83,43 @@ void RenderForwardMobile::ForwardIDStorageMobile::map_forward_id(RendererRD::For
 void RenderForwardMobile::fill_push_constant_instance_indices(SceneState::InstanceData *p_instance_data, const GeometryInstanceForwardMobile *p_instance) {
 	uint64_t current_frame = RSG::rasterizer->get_frame_number();
 
-	p_instance_data->omni_lights[0] = 0xFFFFFFFF;
-	p_instance_data->omni_lights[1] = 0xFFFFFFFF;
-
 	uint32_t idx = 0;
-	for (uint32_t i = 0; i < p_instance->omni_light_count; i++) {
-		uint32_t ofs = idx < 4 ? 0 : 1;
-		uint32_t shift = (idx & 0x3) << 3;
-		uint32_t mask = ~(0xFF << shift);
-
+	uint32_t omni_words[4] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+	for (uint32_t i = 0; i < p_instance->omni_light_count && idx < 16; i++) {
 		if (forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT].last_pass[p_instance->omni_lights[i]] == current_frame) {
-			p_instance_data->omni_lights[ofs] &= mask;
-			p_instance_data->omni_lights[ofs] |= uint32_t(forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT].map[p_instance->omni_lights[i]]) << shift;
+			uint32_t shift = (idx & 0x3) << 3;
+			uint32_t &word = omni_words[idx >> 2];
+			word &= ~(0xFFu << shift);
+			word |= uint32_t(forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT].map[p_instance->omni_lights[i]]) << shift;
 			idx++;
 		}
 	}
+	p_instance_data->omni_lights[0] = omni_words[0];
+	p_instance_data->omni_lights[1] = omni_words[1];
+	p_instance_data->omni_lights_hi[0] = omni_words[2];
+	p_instance_data->omni_lights_hi[1] = omni_words[3];
 
-	p_instance_data->spot_lights[0] = 0xFFFFFFFF;
-	p_instance_data->spot_lights[1] = 0xFFFFFFFF;
-
+	uint32_t spot_words[4] = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
 	idx = 0;
-	for (uint32_t i = 0; i < p_instance->spot_light_count; i++) {
-		uint32_t ofs = idx < 4 ? 0 : 1;
-		uint32_t shift = (idx & 0x3) << 3;
-		uint32_t mask = ~(0xFF << shift);
+	for (uint32_t i = 0; i < p_instance->spot_light_count && idx < 16; i++) {
 		if (forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT].last_pass[p_instance->spot_lights[i]] == current_frame) {
-			p_instance_data->spot_lights[ofs] &= mask;
-			p_instance_data->spot_lights[ofs] |= uint32_t(forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT].map[p_instance->spot_lights[i]]) << shift;
+			uint32_t shift = (idx & 0x3) << 3;
+			uint32_t &word = spot_words[idx >> 2];
+			word &= ~(0xFFu << shift);
+			word |= uint32_t(forward_id_storage_mobile->forward_id_allocators[RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT].map[p_instance->spot_lights[i]]) << shift;
 			idx++;
 		}
 	}
+	p_instance_data->spot_lights[0] = spot_words[0];
+	p_instance_data->spot_lights[1] = spot_words[1];
+	p_instance_data->spot_lights_hi[0] = spot_words[2];
+	p_instance_data->spot_lights_hi[1] = spot_words[3];
 
 	p_instance_data->area_lights[0] = 0xFFFFFFFF;
 	p_instance_data->area_lights[1] = 0xFFFFFFFF;
 
 	idx = 0;
-	for (uint32_t i = 0; i < p_instance->area_light_count; i++) {
+	for (uint32_t i = 0; i < p_instance->area_light_count && idx < 8; i++) {
 		uint32_t ofs = idx < 4 ? 0 : 1;
 		uint32_t shift = (idx & 0x3) << 3;
 		uint32_t mask = ~(0xFF << shift);
@@ -176,6 +177,17 @@ void RenderForwardMobile::RenderBufferDataForwardMobile::free_data() {
 	if (render_buffers) {
 		render_buffers->clear_context(RB_SCOPE_MOBILE);
 	}
+
+	if (fsr2_context) {
+		memdelete(fsr2_context);
+		fsr2_context = nullptr;
+	}
+}
+
+void RenderForwardMobile::RenderBufferDataForwardMobile::ensure_fsr2(RendererRD::FSR2Effect *p_effect) {
+	if (fsr2_context == nullptr) {
+		fsr2_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
+	}
 }
 
 void RenderForwardMobile::RenderBufferDataForwardMobile::configure(RenderSceneBuffersRD *p_render_buffers) {
@@ -196,6 +208,10 @@ RID RendererSceneRenderImplementation::RenderForwardMobile::RenderBufferDataForw
 
 	RID velocity = render_buffers->get_velocity_buffer(false);
 	RID velocity_depth = render_buffers->get_velocity_depth_buffer();
+	if (velocity_depth.is_null() && render_buffers->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED) {
+		// NPE: no XR override; reuse the scene depth buffer (the colour pass clears it again).
+		velocity_depth = render_buffers->get_depth_texture();
+	}
 
 	if (velocity.is_valid() && velocity_depth.is_valid()) {
 		Vector<RID> textures;
@@ -462,8 +478,8 @@ RD::DataFormat RenderForwardMobile::_render_buffers_get_preferred_color_format()
 }
 
 bool RenderForwardMobile::_render_buffers_can_be_storage() {
-	// Doesn't support storage
-	return false;
+	// Tile-GPU friendly default: no storage. FSR2 compute passes need storage images, so opt in via setting.
+	return npe_storage_for_fsr2;
 }
 
 RID RenderForwardMobile::_setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, bool p_use_directional_shadow_atlas, uint32_t p_pass_offset) {
@@ -843,6 +859,67 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 	RENDER_TIMESTAMP("Prepare 3D Scene");
 
+	// NPE: two-phase Hi-Z (rendering/npe/gpu_cull_hiz_two_phase). True when this frame's phase-1 cull used Hi-Z on at
+	// least one indirect multimesh; the opaque pass is then split so that phase 2 can run after the pyramid build.
+	bool npe_two_phase = false;
+
+	// NPE: GPU frustum culling of indirect multimeshes (opt-in, rendering/npe/gpu_cull_multimesh) and the GPU LOD
+	// split of LOD groups (opt-in, rendering/npe/gpu_lod). Both use this camera; reflection probes skip them.
+	{
+		RendererRD::MeshStorage *npe_mesh_storage = RendererRD::MeshStorage::get_singleton();
+		if ((npe_mesh_storage->npe_gpu_cull || npe_mesh_storage->npe_gpu_lod) && !is_reflection_probe && p_render_data->instances) {
+			Vector<Plane> npe_planes = p_render_data->scene_data->cam_projection.get_projection_planes(p_render_data->scene_data->cam_transform);
+			if (npe_planes.size() == 6) {
+				const float npe_min_px = GLOBAL_GET("rendering/npe/gpu_cull_min_pixels");
+				const float npe_cot_y = p_render_data->scene_data->cam_projection.columns[1][1];
+				const float npe_h = float(rb->get_internal_size().y);
+				const float npe_k = (npe_min_px > 0.0f && !p_render_data->scene_data->cam_projection.is_orthogonal() && npe_cot_y > 0.0f) ? npe_min_px / (0.5f * npe_h * npe_cot_y) : 0.0f;
+				// NPE: Hi-Z (opt-in, rendering/npe/gpu_cull_hiz) tests against the previous frame's depth pyramid.
+				const bool npe_hiz_on = npe_mesh_storage->npe_gpu_cull_hiz && rb->get_view_count() == 1 && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED;
+				RendererRD::NpeMultimeshCull::HiZInput npe_hiz;
+				const bool npe_use_hiz = npe_hiz_on && npe_mesh_storage->npe_get_cull()->hiz_query(rb->get_depth_texture(), rb->get_internal_size(), p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, npe_hiz);
+				if (npe_mesh_storage->npe_gpu_cull) {
+					const bool npe_want_two_phase = npe_use_hiz && npe_mesh_storage->npe_gpu_cull_hiz_two_phase;
+					bool npe_any_indirect = false;
+					for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+						GeometryInstanceForwardMobile *gi = static_cast<GeometryInstanceForwardMobile *>((*p_render_data->instances)[i]);
+						if ((gi->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) && gi->data->base_type == RSE::INSTANCE_MULTIMESH) {
+							npe_mesh_storage->multimesh_gpu_cull(gi->data->base, npe_planes.ptr(), npe_k, npe_use_hiz ? &npe_hiz : nullptr, npe_want_two_phase);
+							npe_any_indirect = true;
+						}
+					}
+					npe_two_phase = npe_want_two_phase && npe_any_indirect;
+				}
+				if (npe_mesh_storage->npe_gpu_lod) {
+					const Transform3D npe_cam = p_render_data->scene_data->cam_transform;
+					npe_mesh_storage->npe_lod_update(npe_planes.ptr(), npe_cam.origin, -npe_cam.basis.get_column(2).normalized(), 0.5f * npe_h * npe_cot_y, p_render_data->scene_data->cam_projection.is_orthogonal());
+				}
+			}
+		}
+	}
+
+	// NPE: GPU cluster-DAG LOD (opt-in, rendering/npe/gpu_cluster_lod). Cuts every instance whose mesh has a DAG;
+	// the element loop draws the cut. Orthographic cameras and reflection probes keep the stock mesh.
+	{
+		RendererRD::MeshStorage *npe_cl_storage = RendererRD::MeshStorage::get_singleton();
+		if (npe_cl_storage->npe_gpu_cluster_lod && !is_reflection_probe && p_render_data->instances && !p_render_data->scene_data->cam_projection.is_orthogonal()) {
+			Vector<Plane> npe_cl_planes = p_render_data->scene_data->cam_projection.get_projection_planes(p_render_data->scene_data->cam_transform);
+			if (npe_cl_planes.size() == 6) {
+				const float npe_cl_proj_px = 0.5f * float(rb->get_internal_size().y) * p_render_data->scene_data->cam_projection.columns[1][1];
+				const uint64_t npe_cl_frame = RSG::rasterizer->get_frame_number();
+				RendererRD::NpeClusterLod *npe_cl = npe_cl_storage->npe_get_cluster();
+				npe_cl->retire_outputs(npe_cl_frame);
+				const Vector3 npe_cl_cam = p_render_data->scene_data->cam_transform.origin;
+				for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+					GeometryInstanceForwardMobile *gi = static_cast<GeometryInstanceForwardMobile *>((*p_render_data->instances)[i]);
+					if (gi->data->base_type == RSE::INSTANCE_MESH && npe_cl->has_dag(gi->data->base)) {
+						npe_cl->update(gi, gi->data->base, gi->transform, npe_cl_planes.ptr(), npe_cl_cam, npe_cl_proj_px, npe_cl_storage->npe_gpu_cluster_lod_error_px, npe_cl_frame);
+					}
+				}
+			}
+		}
+	}
+
 	_update_vrs(rb);
 
 	if (rb->has_texture(RB_SCOPE_VRS, RB_TEXTURE)) {
@@ -856,7 +933,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 	RID render_target = rb->get_render_target();
 	if (render_target.is_valid()) {
-		p_render_data->scene_data->calculate_motion_vectors = texture_storage->render_target_get_override_velocity(render_target).is_valid();
+		p_render_data->scene_data->calculate_motion_vectors = texture_storage->render_target_get_override_velocity(render_target).is_valid() || (!is_reflection_probe && rb->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_FSR2);
 		has_depth_texture_override = texture_storage->render_target_get_override_depth(render_target).is_valid();
 	} else {
 		p_render_data->scene_data->calculate_motion_vectors = false;
@@ -876,7 +953,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	RID framebuffer;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	bool merge_transparent_pass = true; // If true: we can do our transparent pass in the same pass as our opaque pass.
-	bool using_subpass_post_process = true; // If true: we can do our post processing in a subpass
+	bool using_subpass_post_process = !npe_storage_for_fsr2; // If true: we can do our post processing in a subpass (storage mode builds the compute tonemapper instead)
 	RendererRD::MaterialStorage::Samplers samplers;
 	bool hdr_render_target = false;
 
@@ -899,6 +976,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		using_subpass_post_process = false;
 	}
 	if (ce_has_post_transparent) {
+		using_subpass_post_process = false;
+	}
+	if (npe_two_phase) {
+		// NPE: the opaque pass ends so that the Hi-Z pyramid of this frame can be built before phase 2 (see below).
+		merge_transparent_pass = false;
 		using_subpass_post_process = false;
 	}
 
@@ -925,6 +1007,11 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	uint32_t positional_light_count = 0;
 	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows);
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
+
+	// NPE: per-tile omni light lists for this view (opt-in, rendering/npe/clustered_lights).
+	if (npe_clustered) {
+		_npe_update_clustered_lights(p_render_data, rb.ptr());
+	}
 
 	p_render_data->directional_light_count = directional_light_count;
 
@@ -1193,6 +1280,7 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		}
 
 		if (rb_data.is_valid() && p_render_data->scene_data->calculate_motion_vectors) {
+			rb->ensure_velocity(); // NPE: allocate our own velocity buffers when no XR override exists.
 			RID mv_fb = rb_data->get_motion_vectors_fb();
 
 			if (mv_fb.is_valid()) {
@@ -1324,6 +1412,38 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 
 			RD::get_singleton()->draw_command_end_label(); // Render 3D Pass / Render Reflection Probe Pass
 
+			if (npe_two_phase) {
+				// NPE: two-phase Hi-Z. The pyramid is built from this frame's opaque depth (sky included). Phase 2 then
+				// tests the multimesh instances that phase 1 rejected and draws the visible ones, depth-tested against
+				// the opaque depth (DRAW_DEFAULT_ALL keeps colour and depth). Transparent passes come after this.
+				RendererRD::MeshStorage *npe_mesh_storage = RendererRD::MeshStorage::get_singleton();
+				RD::get_singleton()->draw_command_begin_label("NPE Hi-Z two-phase");
+				npe_mesh_storage->npe_cull->hiz_build(rb.ptr(), rb->get_depth_texture(), rb->get_internal_size(), p_render_data->scene_data->get_cam_projection(), p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform);
+				for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+					GeometryInstanceForwardMobile *gi = static_cast<GeometryInstanceForwardMobile *>((*p_render_data->instances)[i]);
+					if ((gi->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) && gi->data->base_type == RSE::INSTANCE_MULTIMESH) {
+						npe_mesh_storage->multimesh_gpu_cull_phase2(gi->data->base);
+					}
+				}
+				if (render_list[RENDER_LIST_OPAQUE].elements.size() > 0) {
+					RenderListParameters npe_p2_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, rp_uniform_set, base_specialization, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count);
+					npe_p2_params.framebuffer_format = fb_format;
+					npe_p2_params.npe_phase2 = true;
+					draw_list = RD::get_singleton()->draw_list_begin(framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 1.0f, 0, p_render_data->render_region, breadcrumb);
+					_render_list(draw_list, fb_format, &npe_p2_params, 0, npe_p2_params.element_count);
+					RD::get_singleton()->draw_list_end();
+				}
+				if (npe_mesh_storage->npe_gpu_cull_hiz_two_phase_log) {
+					for (uint32_t i = 0; i < p_render_data->instances->size(); i++) {
+						GeometryInstanceForwardMobile *gi = static_cast<GeometryInstanceForwardMobile *>((*p_render_data->instances)[i]);
+						if ((gi->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) && gi->data->base_type == RSE::INSTANCE_MULTIMESH) {
+							npe_mesh_storage->multimesh_npe_phase2_log(gi->data->base);
+						}
+					}
+				}
+				RD::get_singleton()->draw_command_end_label(); // NPE Hi-Z two-phase
+			}
+
 			// rendering effects
 			if (ce_has_pre_transparent) {
 				_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
@@ -1374,11 +1494,91 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 		}
 	}
 
+	// NPE: depth pyramid of this frame for the next frame's Hi-Z cull (opt-in, rendering/npe/gpu_cull_hiz).
+	{
+		RendererRD::MeshStorage *npe_mesh_storage = RendererRD::MeshStorage::get_singleton();
+		if (npe_mesh_storage->npe_gpu_cull_hiz && npe_mesh_storage->npe_cull && !is_reflection_probe && !npe_two_phase && rb->get_view_count() == 1 && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_depth_texture().is_valid()) {
+			npe_mesh_storage->npe_cull->hiz_build(rb.ptr(), rb->get_depth_texture(), rb->get_internal_size(), p_render_data->scene_data->get_cam_projection(), p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform);
+		}
+	}
+
 	if (rb_data.is_valid() && !using_subpass_post_process) {
 		RD::get_singleton()->draw_command_begin_label("Post Process Pass");
 
 		if (ce_has_post_transparent) {
 			_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_POST_TRANSPARENT, p_render_data);
+		}
+
+		if (!is_reflection_probe && rb->get_scaling_3d_mode() == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 && fsr2_effect) {
+			rb_data->ensure_fsr2(fsr2_effect);
+			rb->ensure_upscaled(); // NPE: Forward+ does this earlier; Mobile never created the upscaled target.
+
+			RID exposure;
+			if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+				exposure = luminance->get_current_luminance_buffer(rb);
+			}
+
+			if (npe_mv_store && npe_use_tu) {
+				// NPE: Mobile lacks Forward+'s camera-motion pass; derive static-geometry motion from depth.
+				npe_mv_store->process(rb, p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, true);
+			}
+
+			RD::get_singleton()->draw_command_begin_label("FSR2");
+			RENDER_TIMESTAMP("FSR2");
+
+			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+				real_t fov = p_render_data->scene_data->cam_projection.get_fov();
+				real_t aspect = p_render_data->scene_data->cam_projection.get_aspect();
+				real_t fovy = p_render_data->scene_data->cam_projection.get_fovy(fov, 1.0 / aspect);
+				Vector2 jitter = p_render_data->scene_data->taa_jitter * Vector2(rb->get_internal_size()) * 0.5f;
+				RendererRD::FSR2Effect::Parameters params;
+				params.context = rb_data->get_fsr2_context();
+				params.internal_size = rb->get_internal_size();
+				params.sharpness = CLAMP(1.0f - (rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
+				params.color = rb->get_internal_texture(v);
+				params.depth = rb->get_depth_texture(v);
+				params.velocity = rb->get_velocity_buffer(false, v);
+				params.reactive = rb->get_internal_texture_reactive(v);
+				params.exposure = exposure;
+				params.output = rb->get_upscaled_texture(v);
+				params.z_near = p_render_data->scene_data->z_near;
+				params.z_far = p_render_data->scene_data->z_far;
+				params.fovy = fovy;
+				params.jitter = jitter;
+				params.delta_time = float(time_step);
+				params.reset_accumulation = false;
+
+				Projection correction;
+				correction.set_depth_correction(true, true, false);
+
+				const Projection &prev_proj = p_render_data->scene_data->prev_cam_projection;
+				const Projection &cur_proj = p_render_data->scene_data->cam_projection;
+				const Transform3D &prev_transform = p_render_data->scene_data->prev_cam_transform;
+				const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
+				params.reprojection = (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * (correction * cur_proj).inverse();
+
+				if (npe_use_tu && npe_tu_effect) {
+					RendererRD::NpeTU::Parameters np;
+					np.render_buffers = rb;
+					np.view = v;
+					np.color = params.color;
+					np.depth = params.depth;
+					np.velocity = params.velocity;
+					np.output = params.output;
+					np.jitter = jitter;
+					np.z_near = params.z_near;
+					np.z_far = params.z_far;
+					np.reset = false;
+					if (GLOBAL_GET("rendering/npe/tu_reactive_mask")) {
+						np.reactive_rects = _npe_alpha_draw_rects(p_render_data, rb->get_target_size());
+					}
+					npe_tu_effect->upscale(np);
+				} else {
+					fsr2_effect->upscale(params);
+				}
+			}
+
+			RD::get_singleton()->draw_command_end_label();
 		}
 
 		// If we need extra effects we do this in its own pass
@@ -1394,6 +1594,65 @@ void RenderForwardMobile::_render_scene(RenderDataRD *p_render_data, const Color
 	}
 
 	_render_buffers_debug_draw(p_render_data);
+}
+
+Vector<Rect2> RenderForwardMobile::_npe_alpha_draw_rects(const RenderDataRD *p_render_data, const Size2i &p_display_size) {
+	// NPE: conservative reactive mask for NPE-TU. Each alpha-blended instance contributes the screen rectangle of its
+	// world AABB (padded by 2 display pixels). Coarse on purpose: it ignores depth and covers the whole box.
+	Vector<Rect2> out;
+	const RenderList &rl = render_list[RENDER_LIST_ALPHA];
+	const Projection &proj = p_render_data->scene_data->cam_projection;
+	const Transform3D view = p_render_data->scene_data->cam_transform.affine_inverse();
+	const float pad_x = 2.0f / MAX(p_display_size.x, 1);
+	const float pad_y = 2.0f / MAX(p_display_size.y, 1);
+	HashSet<const GeometryInstanceForwardMobile *> seen;
+	for (uint32_t i = 0; i < rl.elements.size(); i++) {
+		const GeometryInstanceForwardMobile *inst = rl.elements[i]->owner;
+		if (seen.has(inst)) {
+			continue;
+		}
+		seen.insert(inst);
+		const AABB &aabb = inst->transformed_aabb;
+		float lo_x = 1e30f, lo_y = 1e30f, hi_x = -1e30f, hi_y = -1e30f;
+		bool behind = false;
+		for (int c = 0; c < 8 && !behind; c++) {
+			Vector3 corner = aabb.position + Vector3((c & 1) ? aabb.size.x : 0.0f, (c & 2) ? aabb.size.y : 0.0f, (c & 4) ? aabb.size.z : 0.0f);
+			Vector3 v = view.xform(corner);
+			Vector4 clip = proj.xform(Vector4(v.x, v.y, v.z, 1.0f));
+			if (clip.w <= 1e-4f) {
+				behind = true;
+				break;
+			}
+			const float ndc_x = clip.x / clip.w;
+			const float ndc_y = clip.y / clip.w;
+			const float uv_x = ndc_x * 0.5f + 0.5f;
+			const float uv_y = 0.5f - ndc_y * 0.5f; // display uv: row 0 at the top
+			lo_x = MIN(lo_x, uv_x);
+			lo_y = MIN(lo_y, uv_y);
+			hi_x = MAX(hi_x, uv_x);
+			hi_y = MAX(hi_y, uv_y);
+		}
+		if (behind) {
+			lo_x = 0.0f;
+			lo_y = 0.0f;
+			hi_x = 1.0f;
+			hi_y = 1.0f;
+		}
+		lo_x = CLAMP(lo_x - pad_x, 0.0f, 1.0f);
+		lo_y = CLAMP(lo_y - pad_y, 0.0f, 1.0f);
+		hi_x = CLAMP(hi_x + pad_x, 0.0f, 1.0f);
+		hi_y = CLAMP(hi_y + pad_y, 0.0f, 1.0f);
+		if (hi_x <= lo_x || hi_y <= lo_y) {
+			continue; // off screen
+		}
+		const Rect2 r(lo_x, lo_y, hi_x - lo_x, hi_y - lo_y);
+		if (out.size() < 16) {
+			out.push_back(r);
+		} else {
+			out.write[15] = out[15].merge(r); // more than 16 blended instances: merge into the last slot
+		}
+	}
+	return out;
 }
 
 /* these are being called from RendererSceneRenderRD::_pre_opaque_render */
@@ -1883,6 +2142,32 @@ void RenderForwardMobile::base_uniforms_changed() {
 	render_base_uniform_set = RID();
 }
 
+void RenderForwardMobile::_npe_update_clustered_lights(RenderDataRD *p_render_data, RenderSceneBuffersRD *p_rb) {
+	// Lights that are active this frame map to buffer indices 0..N-1 of their type (see LightStorage::update_light_buffers).
+	auto active_light_count = [this](RendererRD::ForwardIDType p_type) -> uint32_t {
+		uint32_t count = 0;
+		if (forward_id_storage_mobile) {
+			const ForwardIDStorageMobile::ForwardIDAllocator &alloc = forward_id_storage_mobile->forward_id_allocators[p_type];
+			const uint64_t current_frame = RSG::rasterizer->get_frame_number();
+			for (uint32_t i = 0; i < alloc.allocations.size(); i++) {
+				if (alloc.allocations[i] && alloc.last_pass[i] == current_frame) {
+					count = MAX(count, uint32_t(alloc.map[i]) + 1);
+				}
+			}
+		}
+		return count;
+	};
+	const uint32_t omni_count = active_light_count(RendererRD::FORWARD_ID_TYPE_OMNI_LIGHT);
+	const uint32_t spot_count = active_light_count(RendererRD::FORWARD_ID_TYPE_SPOT_LIGHT);
+
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+	const Size2i screen_size = p_rb->get_internal_size();
+	if (npe_clustered->update(light_storage->get_omni_light_buffer(), omni_count, light_storage->get_spot_light_buffer(), spot_count, p_render_data->scene_data->cam_projection.inverse(), screen_size)) {
+		// The tile buffer was reallocated: the base uniform set has to be rebuilt.
+		base_uniforms_changed();
+	}
+}
+
 void RenderForwardMobile::_update_render_base_uniform_set() {
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
@@ -2048,6 +2333,14 @@ void RenderForwardMobile::_update_render_base_uniform_set() {
 			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 			RID decal_atlas = RendererRD::TextureStorage::get_singleton()->area_light_atlas_get_texture();
 			u.append_id(decal_atlas);
+			uniforms.push_back(u);
+		}
+
+		if (npe_clustered) {
+			RD::Uniform u;
+			u.binding = 18;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.append_id(npe_clustered->get_tile_buffer());
 			uniforms.push_back(u);
 		}
 
@@ -2450,6 +2743,9 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 		if (inst->instance_count == 0) {
 			continue;
 		}
+		if (p_params->npe_phase2 && !((inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT) && mesh_storage->multimesh_npe_phase2_ready(inst->data->base))) {
+			continue; // NPE two-phase: phase 2 draws only the indirect multimeshes it ran for this frame
+		}
 
 		SceneShaderForwardMobile::ShaderSpecialization pipeline_specialization = p_params->base_specialization;
 		pipeline_specialization.multimesh = bool(inst->flags_cache & INSTANCE_DATA_FLAG_MULTIMESH);
@@ -2526,6 +2822,9 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 
 		pipeline_key.primitive_type = surf->primitive;
 		RID xforms_uniform_set = surf->owner->transforms_uniform_set;
+		if (p_params->npe_phase2 && (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_INDIRECT)) {
+			xforms_uniform_set = mesh_storage->multimesh_npe_phase2_uniform_set(inst->data->base, scene_shader.default_shader_rd, TRANSFORMS_UNIFORM_SET);
+		}
 
 		switch (p_params->pass_mode) {
 			case PASS_MODE_COLOR:
@@ -2548,7 +2847,7 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 				pipeline_key.version = SceneShaderForwardMobile::SHADER_VERSION_DEPTH_PASS_WITH_MATERIAL;
 			} break;
 			case PASS_MODE_MOTION_VECTORS: {
-				pipeline_key.version = SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW;
+				pipeline_key.version = p_params->view_count > 1 ? SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS_MULTIVIEW : SceneShaderForwardMobile::SHADER_VERSION_MOTION_VECTORS;
 			}
 		}
 
@@ -2620,6 +2919,14 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 				index_array_rd = RID();
 			}
 
+			// NPE: GPU cluster-DAG LOD. Surface 0 of a cut instance draws the cut's index buffer with an indirect command.
+			RID npe_cl_cmd;
+			if (!emulate_point_size && element_info.lod_index == 0 && surf->surface_index == 0 && surf->owner->data->base_type == RSE::INSTANCE_MESH && mesh_storage->npe_gpu_cluster_lod && mesh_storage->npe_cluster) {
+				RID npe_cl_index_array;
+				if (mesh_storage->npe_cluster->get_output(surf->owner, RSG::rasterizer->get_frame_number(), npe_cl_index_array, npe_cl_cmd)) {
+					index_array_rd = npe_cl_index_array;
+				}
+			}
 			if (prev_vertex_array_rd != vertex_array_rd) {
 				RD::get_singleton()->draw_list_bind_vertex_array(draw_list, vertex_array_rd);
 				prev_vertex_array_rd = vertex_array_rd;
@@ -2684,7 +2991,9 @@ void RenderForwardMobile::_render_list_template(RenderingDevice::DrawListID p_dr
 				}
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
 			} else if (indirect) {
-				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), p_params->npe_phase2 ? mesh_storage->multimesh_npe_phase2_command_buffer(surf->owner->data->base) : mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+			} else if (npe_cl_cmd.is_valid()) {
+				RD::get_singleton()->draw_list_draw_indirect(draw_list, true, npe_cl_cmd, 0, 1, 0);
 			} else {
 				RD::get_singleton()->draw_list_draw(draw_list, index_array_rd.is_valid(), instance_count);
 			}
@@ -2777,7 +3086,7 @@ uint32_t RenderForwardMobile::get_max_lights_total() {
 }
 
 uint32_t RenderForwardMobile::get_max_lights_per_mesh() {
-	return (uint32_t)MAX_RDL_CULL;
+	return (uint32_t)MAX_LIGHTS_CULL;
 }
 
 void RenderForwardMobile::GeometryInstanceForwardMobile::clear_light_instances() {
@@ -2788,7 +3097,7 @@ void RenderForwardMobile::GeometryInstanceForwardMobile::clear_light_instances()
 
 void RenderForwardMobile::GeometryInstanceForwardMobile::pair_light_instance(
 		const RID p_light_instance, RSE::LightType light_type, uint32_t placement_idx) {
-	if (placement_idx < (uint32_t)MAX_RDL_CULL) {
+	if (placement_idx < (uint32_t)MAX_LIGHTS_CULL) {
 		RendererRD::ForwardID light_id = RendererRD::LightStorage::get_singleton()->light_instance_get_forward_id(p_light_instance);
 		switch (light_type) {
 			case RSE::LIGHT_OMNI: {
@@ -3608,7 +3917,24 @@ RenderForwardMobile::RenderForwardMobile() {
 	}
 #endif
 
+	// NPE: opt-in clustered omni and spot lights. Off by default; when off the generated shader source is unchanged.
+	npe_clustered_lights = GLOBAL_DEF("rendering/npe/clustered_lights", false);
+	if (npe_clustered_lights) {
+		defines += "\n#define NPE_CLUSTERED_LIGHTS\n";
+	}
+
 	scene_shader.init(defines);
+
+	if (npe_clustered_lights) {
+		const bool npe_log_overflow = GLOBAL_DEF("rendering/npe/clustered_lights_log_overflow", false);
+		npe_clustered = memnew(RendererRD::NpeClusteredLights(npe_log_overflow));
+	}
+
+	npe_storage_for_fsr2 = GLOBAL_DEF("rendering/npe/mobile_temporal_upscale", false);
+	npe_use_tu = GLOBAL_DEF("rendering/npe/use_npe_tu", true);
+	fsr2_effect = memnew(RendererRD::FSR2Effect);
+	npe_tu_effect = memnew(RendererRD::NpeTU);
+	npe_mv_store = memnew(RendererRD::MotionVectorsStore);
 
 	_update_shader_quality_settings();
 	_update_global_pipeline_data_requirements_from_project();
@@ -3621,6 +3947,24 @@ RenderForwardMobile::RenderForwardMobile() {
 
 RenderForwardMobile::~RenderForwardMobile() {
 	RSG::light_storage->directional_shadow_atlas_set_size(0);
+
+	if (npe_clustered) {
+		memdelete(npe_clustered);
+		npe_clustered = nullptr;
+	}
+
+	if (npe_mv_store) {
+		memdelete(npe_mv_store);
+		npe_mv_store = nullptr;
+	}
+	if (npe_tu_effect) {
+		memdelete(npe_tu_effect);
+		npe_tu_effect = nullptr;
+	}
+	if (fsr2_effect) {
+		memdelete(fsr2_effect);
+		fsr2_effect = nullptr;
+	}
 
 	if (ltc.lut1_texture.is_valid()) {
 		RS::get_singleton()->free_rid(ltc.lut1_texture);

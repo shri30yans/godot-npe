@@ -32,6 +32,10 @@
 
 #include "core/templates/paged_allocator.h"
 #include "servers/rendering/multi_uma_buffer.h"
+#include "servers/rendering/renderer_rd/effects/fsr2.h"
+#include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/effects/npe_tu.h"
+#include "servers/rendering/renderer_rd/forward_mobile/npe_clustered_lights.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 
@@ -59,6 +63,7 @@ private:
 
 	enum {
 		MAX_LIGHTMAPS = 8,
+		MAX_LIGHTS_CULL = 16, // NPE: per-instance omni/spot light cap (was 8)
 		MAX_RDL_CULL = 8, // maximum number of reflection probes, decals or lights we can cull per geometry instance
 		INSTANCE_DATA_BUFFER_MIN_SIZE = 4096
 	};
@@ -93,9 +98,26 @@ private:
 
 		RID get_motion_vectors_fb();
 
+		// NPE: temporal upscaling (FSR 2) on the Mobile renderer.
+		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
+		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
+
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
+		RendererRD::FSR2Context *fsr2_context = nullptr;
 	};
+
+	RendererRD::FSR2Effect *fsr2_effect = nullptr;
+	RendererRD::MotionVectorsStore *npe_mv_store = nullptr; // NPE: camera-motion vectors for Mobile
+	RendererRD::NpeTU *npe_tu_effect = nullptr; // NPE: our own temporal upscaler
+	bool npe_use_tu = true;
+
+	// NPE: opt-in clustered omni lights (project setting rendering/npe/clustered_lights, default off).
+	bool npe_clustered_lights = false;
+	RendererRD::NpeClusteredLights *npe_clustered = nullptr;
+	void _npe_update_clustered_lights(RenderDataRD *p_render_data, RenderSceneBuffersRD *p_rb);
+		// NPE: screen-space uv rectangles of this frame's alpha-blended draws (reactive mask, rendering/npe/tu_reactive_mask).
+		Vector<Rect2> _npe_alpha_draw_rects(const RenderDataRD *p_render_data, const Size2i &p_display_size);
 
 	virtual void setup_render_buffer_data(Ref<RenderSceneBuffersRD> p_render_buffers) override;
 
@@ -139,6 +161,7 @@ private:
 		RD::FramebufferFormatID framebuffer_format = 0;
 		uint32_t element_offset = 0;
 		uint32_t subpass = 0;
+		bool npe_phase2 = false; // NPE two-phase Hi-Z: draw only the phase-2 survivors of indirect multimeshes
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, RID p_render_pass_uniform_set, SceneShaderForwardMobile::ShaderSpecialization p_base_specialization, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0) {
 			elements = p_elements;
@@ -231,6 +254,8 @@ private:
 			uint32_t area_lights[2]; // Packed area lights.
 			uint32_t decals[2]; // Packed spot lights.
 			uint32_t padding[2];
+			uint32_t omni_lights_hi[2]; // NPE: omni lights 8..15
+			uint32_t spot_lights_hi[2]; // NPE: spot lights 8..15
 #ifdef REAL_T_IS_DOUBLE
 			float model_precision[4];
 			float prev_model_precision[4];
@@ -424,6 +449,7 @@ protected:
 
 	virtual RD::DataFormat _render_buffers_get_preferred_color_format() override;
 	virtual bool _render_buffers_can_be_storage() override;
+	bool npe_storage_for_fsr2 = false; // project setting rendering/npe/mobile_temporal_upscale
 
 	virtual RID _render_buffers_get_normal_texture(Ref<RenderSceneBuffersRD> p_render_buffers) override;
 	virtual RID _render_buffers_get_velocity_texture(Ref<RenderSceneBuffersRD> p_render_buffers) override;
@@ -554,11 +580,11 @@ protected:
 		uint32_t reflection_probe_count = 0;
 		RendererRD::ForwardID reflection_probes[MAX_RDL_CULL];
 		uint32_t omni_light_count = 0;
-		RendererRD::ForwardID omni_lights[MAX_RDL_CULL];
+		RendererRD::ForwardID omni_lights[MAX_LIGHTS_CULL];
 		uint32_t spot_light_count = 0;
-		RendererRD::ForwardID spot_lights[MAX_RDL_CULL];
+		RendererRD::ForwardID spot_lights[MAX_LIGHTS_CULL];
 		uint32_t area_light_count = 0;
-		RendererRD::ForwardID area_lights[MAX_RDL_CULL];
+		RendererRD::ForwardID area_lights[MAX_LIGHTS_CULL];
 		uint32_t decals_count = 0;
 		RendererRD::ForwardID decals[MAX_RDL_CULL];
 

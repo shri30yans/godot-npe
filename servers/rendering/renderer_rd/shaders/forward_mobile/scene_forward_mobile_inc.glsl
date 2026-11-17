@@ -180,6 +180,13 @@ uint option_to_count(uint option, uint bound) {
 	}
 }
 
+// NPE: 16 packed 8-bit light indices per instance (lo = lights 0..7, hi = lights 8..15).
+uint npe_packed_light_index(uvec2 lo, uvec2 hi, uint i) {
+	uint w = i >> 2;
+	uint word = (w == 0u) ? lo.x : ((w == 1u) ? lo.y : ((w == 2u) ? hi.x : hi.y));
+	return (word >> ((i & 3u) * 8u)) & 0xFFu;
+}
+
 uint sc_omni_lights(uint bound) {
 	uint option = (sc_packed_1() >> 12) & 3U;
 	return option_to_count(option, bound);
@@ -262,6 +269,43 @@ layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
 	LightData data[];
 }
 omni_lights;
+
+#ifdef NPE_CLUSTERED_LIGHTS
+// NPE: per-tile omni and spot light lists written by the npe_light_tiles compute pass (rendering/npe/clustered_lights).
+// Layout (uints): header of 8 (tile_count_x, tile_count_y, then overflow counters the shader does not read here),
+// then one record of 130 uints per tile: [0] omni count, [1..64] omni light indices packed two per uint (16 bits each,
+// low half first), [65] spot count, [66..129] spot light indices packed the same way.
+layout(set = 0, binding = 18, std430) restrict readonly buffer NpeTileLights {
+	uint data[];
+}
+npe_tile_lights;
+
+#define NPE_TILE_PIXELS 16.0
+#define NPE_TILE_HEADER_UINTS 8u
+#define NPE_TILE_LIST_UINTS 65u
+#define NPE_TILE_RECORD_UINTS 130u
+#define NPE_TILE_NONE 0xFFFFFFFFu
+
+// Record base of the tile under a fragment, or NPE_TILE_NONE outside the tile grid.
+uint npe_tile_record_base(vec2 p_frag_coord) {
+	uvec2 tile = uvec2(max(p_frag_coord, vec2(0.0)) / NPE_TILE_PIXELS);
+	uint tiles_x = npe_tile_lights.data[0];
+	if (tile.x >= tiles_x || tile.y >= npe_tile_lights.data[1]) {
+		return NPE_TILE_NONE;
+	}
+	return NPE_TILE_HEADER_UINTS + (tile.y * tiles_x + tile.x) * NPE_TILE_RECORD_UINTS;
+}
+
+// p_list: 0 = omni, 1 = spot.
+uint npe_tile_list_count(uint p_base, uint p_list) {
+	return (p_base == NPE_TILE_NONE) ? 0u : npe_tile_lights.data[p_base + p_list * NPE_TILE_LIST_UINTS];
+}
+
+uint npe_tile_list_index(uint p_base, uint p_list, uint p_i) {
+	uint word = p_base + p_list * NPE_TILE_LIST_UINTS + 1u + (p_i >> 1u);
+	return (npe_tile_lights.data[word] >> ((p_i & 1u) * 16u)) & 0xFFFFu;
+}
+#endif
 
 layout(set = 0, binding = 4, std430) restrict readonly buffer SpotLights {
 	LightData data[];
@@ -359,6 +403,8 @@ struct InstanceData {
 	uvec2 area_lights;
 	uvec2 decals;
 	uvec2 padding;
+	uvec2 omni_lights_hi;
+	uvec2 spot_lights_hi;
 #ifdef USE_DOUBLE_PRECISION
 	vec4 model_precision;
 	vec4 prev_model_precision;

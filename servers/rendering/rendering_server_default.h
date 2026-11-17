@@ -459,6 +459,10 @@ public:
 
 	FUNC2(multimesh_set_visible_instances, RID, int)
 	FUNC1RC(int, multimesh_get_visible_instances, RID)
+	FUNC4(multimesh_set_npe_lod, RID, const TypedArray<RID> &, const PackedFloat32Array &, float)
+	FUNC2(multimesh_set_npe_lod_error, RID, const PackedFloat32Array &)
+	FUNC3(mesh_set_npe_cluster_dag, RID, const PackedFloat32Array &, const PackedInt32Array &)
+	FUNC1RC(RID, multimesh_get_npe_lod_state_rd_rid, RID)
 
 	/* SKELETON API */
 

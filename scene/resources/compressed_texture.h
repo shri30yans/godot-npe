@@ -66,9 +66,21 @@ private:
 	int w = 0;
 	int h = 0;
 	mutable Ref<BitMap> alpha_cache;
+	int npe_resident_size = 0; // NPE: largest dimension currently resident (usage-driven streaming).
 
-	Error _load_data(const String &p_path, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit, int p_size_limit = 0);
+	Error _load_data(const String &p_path, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit, int p_size_limit = 0, int p_npe_size = 0, bool *r_npe_low = nullptr);
 	virtual void reload_from_file() override;
+
+	// NPE: progressive texture loading (low mip chain first, full or budget-capped chain on a worker thread).
+	struct NpeUpgrade {
+		Ref<CompressedTexture2D> tex;
+		String path;
+		int max_size = 0;
+	};
+	static void _npe_upgrade_task(void *p_ud);
+	void _npe_apply_upgrade(Ref<Image> p_image);
+	// NPE usage-driven streaming: main-thread request from NpeTextureUsage; p_desired is in texels (largest side).
+	void _npe_request_upgrade(int p_desired);
 
 	static void _requested_3d(void *p_ud);
 	static void _requested_roughness(void *p_ud, const String &p_normal_path, RSE::TextureDetectRoughnessChannel p_roughness_channel);

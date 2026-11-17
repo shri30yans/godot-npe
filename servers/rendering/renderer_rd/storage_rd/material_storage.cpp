@@ -38,6 +38,7 @@
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/scene_shader_forward_mobile.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
+#include "servers/rendering/npe_shadow_epoch.h"
 #include "servers/rendering/storage/variant_converters.h"
 
 using namespace RendererRD;
@@ -2479,6 +2480,7 @@ void MaterialStorage::material_free(RID p_rid) {
 }
 
 void MaterialStorage::material_set_shader(RID p_material, RID p_shader) {
+	g_npe_shadow_epoch++; // NPE: shader change may alter vertex shadows, invalidate cache
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
 
@@ -2538,6 +2540,7 @@ MaterialStorage::ShaderData *MaterialStorage::material_get_shader_data(RID p_mat
 }
 
 void MaterialStorage::material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) {
+	g_npe_shadow_epoch++; // NPE: uniforms can move geometry in vertex(), invalidate cache
 	Material *material = material_owner.get_or_null(p_material);
 	ERR_FAIL_NULL(material);
 
@@ -2563,6 +2566,19 @@ Variant MaterialStorage::material_get_param(RID p_material, const StringName &p_
 		return material->params[p_param];
 	} else {
 		return Variant();
+	}
+}
+
+// NPE: texture-valued params are stored as RID variants (see material_set_param callers in scene/resources/material.cpp).
+void MaterialStorage::material_get_texture_rids(RID p_material, Vector<RID> &r_textures) const {
+	Material *material = material_owner.get_or_null(p_material);
+	if (!material) {
+		return;
+	}
+	for (const KeyValue<StringName, Variant> &E : material->params) {
+		if (E.value.get_type() == Variant::RID) {
+			r_textures.push_back(E.value);
+		}
 	}
 }
 

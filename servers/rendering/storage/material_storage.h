@@ -85,6 +85,8 @@ public:
 
 	virtual void material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) = 0;
 	virtual Variant material_get_param(RID p_material, const StringName &p_param) const = 0;
+	// NPE: appends the RIDs of all texture-valued parameters of the material (used for usage-driven streaming).
+	virtual void material_get_texture_rids(RID p_material, Vector<RID> &r_textures) const {}
 
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) = 0;
 

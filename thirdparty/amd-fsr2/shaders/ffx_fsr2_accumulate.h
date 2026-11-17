@@ -262,7 +262,12 @@ void Accumulate(FfxInt32x2 iPxHrPos)
     RectificationBox clippingBox;
     FfxFloat32x4 fUpsampledColorAndWeight = ComputeUpsampledColorAndWeight(params, clippingBox, fThisFrameReactiveFactor);
     
+#if FFX_FSR2_OPTION_SHADER_OPT_ULTRA_PERFORMANCE
+    // Arm ASR ultra-performance branch: luma instability disabled.
+    const FfxFloat32 fLumaInstabilityFactor = 0.0f;
+#else
     const FfxFloat32 fLumaInstabilityFactor = ComputeLumaInstabilityFactor(params, clippingBox, fThisFrameReactiveFactor, fLuminanceDiff);
+#endif
 
 
     FfxFloat32x3 fAccumulation = ComputeBaseAccumulationWeight(params, fThisFrameReactiveFactor, bInMotionLastFrame, fUpsampledColorAndWeight.w, lockState);

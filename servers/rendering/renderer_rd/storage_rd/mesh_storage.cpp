@@ -30,7 +30,9 @@
 
 #include "mesh_storage.h"
 
+#include "core/config/project_settings.h"
 #include "servers/rendering/renderer_viewport.h"
+#include "servers/rendering/npe_shadow_epoch.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
 
@@ -44,6 +46,18 @@ MeshStorage *MeshStorage::get_singleton() {
 
 MeshStorage::MeshStorage() {
 	singleton = this;
+	npe_gpu_cull = GLOBAL_DEF("rendering/npe/gpu_cull_multimesh", false);
+	GLOBAL_DEF("rendering/npe/gpu_cull_min_pixels", 0.0f);
+	npe_gpu_cull_hiz = GLOBAL_DEF("rendering/npe/gpu_cull_hiz", false);
+	GLOBAL_DEF("rendering/npe/gpu_cull_hiz_margin", 0.0f);
+	GLOBAL_DEF("rendering/npe/gpu_cull_hiz_motion_margin", 0.0f);
+	npe_hiz_keep_frames = GLOBAL_DEF("rendering/npe/gpu_cull_hiz_keep_frames", 0);
+	npe_gpu_cull_hiz_two_phase = GLOBAL_DEF("rendering/npe/gpu_cull_hiz_two_phase", false);
+	npe_gpu_cluster_lod = GLOBAL_DEF("rendering/npe/gpu_cluster_lod", false);
+	npe_gpu_cluster_lod_error_px = GLOBAL_DEF("rendering/npe/gpu_cluster_lod_error_px", 1.0f);
+	npe_gpu_cull_hiz_two_phase_log = GLOBAL_DEF("rendering/npe/gpu_cull_hiz_two_phase_log", false);
+	npe_gpu_lod = GLOBAL_DEF("rendering/npe/gpu_lod", false);
+	npe_gpu_lod_error_px = GLOBAL_DEF("rendering/npe/gpu_lod_error_px", 1.0f);
 
 	default_rd_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4);
 
@@ -194,6 +208,21 @@ MeshStorage::~MeshStorage() {
 	}
 
 	skeleton_shader.shader.version_free(skeleton_shader.version);
+	if (npe_cull) {
+		memdelete(npe_cull);
+	}
+	for (KeyValue<RID, NpeLodGroup> &E : npe_lod_groups) {
+		if (E.value.state.is_valid()) {
+			RD::get_singleton()->free_rid(E.value.state);
+		}
+	}
+	npe_lod_groups.clear();
+	if (npe_lod) {
+		memdelete(npe_lod);
+	}
+	if (npe_cluster) {
+		memdelete(npe_cluster);
+	}
 
 	RD::get_singleton()->free_rid(default_rd_storage_buffer);
 
@@ -261,6 +290,7 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 
 /// Returns stride
 void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) {
+	g_npe_shadow_epoch++; // NPE: surface data changed, invalidate cached directional shadows
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 
@@ -515,6 +545,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 }
 
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
+	g_npe_shadow_epoch++; // NPE: surface data changed, invalidate cached directional shadows
 	Mesh::Surface &s = *p_mesh->surfaces[p_surface];
 
 	if (s.vertex_buffer.is_valid()) {
@@ -569,6 +600,7 @@ RSE::BlendShapeMode MeshStorage::mesh_get_blend_shape_mode(RID p_mesh) const {
 }
 
 void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
+	g_npe_shadow_epoch++; // NPE: surface data changed, invalidate cached directional shadows
 	ERR_FAIL_COND(p_data.is_empty());
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
@@ -582,6 +614,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
+	g_npe_shadow_epoch++; // NPE: surface data changed, invalidate cached directional shadows
 	ERR_FAIL_COND(p_data.is_empty());
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
@@ -595,6 +628,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 }
 
 void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
+	g_npe_shadow_epoch++; // NPE: surface data changed, invalidate cached directional shadows
 	ERR_FAIL_COND(p_data.is_empty());
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
@@ -862,6 +896,7 @@ void MeshStorage::mesh_set_shadow_mesh(RID p_mesh, RID p_shadow_mesh) {
 }
 
 void MeshStorage::mesh_clear(RID p_mesh) {
+	g_npe_shadow_epoch++; // NPE: surface data changed, invalidate cached directional shadows
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 
@@ -892,6 +927,7 @@ void MeshStorage::mesh_clear(RID p_mesh) {
 }
 
 void MeshStorage::mesh_surface_remove(RID p_mesh, int p_surface) {
+	g_npe_shadow_epoch++; // NPE: surface data changed, invalidate cached directional shadows
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
@@ -1539,6 +1575,12 @@ void MeshStorage::_multimesh_free(RID p_rid) {
 	_interpolation_data.notify_free_multimesh(p_rid);
 	_update_dirty_multimeshes();
 	multimesh_allocate_data(p_rid, 0, RSE::MULTIMESH_TRANSFORM_2D);
+	if (NpeLodGroup *group = npe_lod_groups.getptr(p_rid)) { // NPE: a freed source drops its LOD group.
+		if (group->state.is_valid()) {
+			RD::get_singleton()->free_rid(group->state);
+		}
+		npe_lod_groups.erase(p_rid);
+	}
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_rid);
 	multimesh->dependency.deleted_notify(p_rid);
 	multimesh_owner.free(p_rid);
@@ -1551,10 +1593,19 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	if (multimesh->instances == p_instances && multimesh->xform_format == p_transform_format && multimesh->uses_colors == p_use_colors && multimesh->uses_custom_data == p_use_custom_data) {
 		return;
 	}
+	_npe_phase2_free(multimesh); // NPE: two-phase buffers are sized by the instance count
 
 	if (multimesh->buffer.is_valid()) {
 		RD::get_singleton()->free_rid(multimesh->buffer);
 		multimesh->buffer = RID();
+		if (multimesh->culled_buffer.is_valid()) {
+			RD::get_singleton()->free_rid(multimesh->culled_buffer);
+			multimesh->culled_buffer = RID();
+		}
+		if (multimesh->npe_keep_buffer.is_valid()) { // NPE: keep-alive stamps are per instance, so they go with the buffer.
+			RD::get_singleton()->free_rid(multimesh->npe_keep_buffer);
+			multimesh->npe_keep_buffer = RID();
+		}
 		multimesh->uniform_set_2d = RID(); //cleared by dependency
 		multimesh->uniform_set_3d = RID(); //cleared by dependency
 	}
@@ -1596,9 +1647,318 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	if (multimesh->instances) {
 		uint32_t buffer_size = multimesh->instances * multimesh->stride_cache * sizeof(float);
 		multimesh->buffer = RD::get_singleton()->storage_buffer_create(buffer_size);
+		if ((npe_gpu_cull || npe_gpu_lod) && multimesh->indirect && p_transform_format == RSE::MULTIMESH_TRANSFORM_3D) {
+			multimesh->culled_buffer = RD::get_singleton()->storage_buffer_create(buffer_size);
+		}
 	}
 
 	multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MULTIMESH);
+}
+
+RendererRD::NpeMultimeshCull *MeshStorage::npe_get_cull() {
+	if (!npe_cull) {
+		npe_cull = memnew(RendererRD::NpeMultimeshCull);
+		npe_cull->hiz_margin_base = (float)GLOBAL_GET("rendering/npe/gpu_cull_hiz_margin");
+		npe_cull->hiz_margin_per_metre = (float)GLOBAL_GET("rendering/npe/gpu_cull_hiz_motion_margin");
+	}
+	return npe_cull;
+}
+
+RendererRD::NpeClusterLod *MeshStorage::npe_get_cluster() {
+	if (!npe_cluster) {
+		npe_cluster = memnew(RendererRD::NpeClusterLod);
+	}
+	return npe_cluster;
+}
+
+void MeshStorage::mesh_set_npe_cluster_dag(RID p_mesh, const PackedFloat32Array &p_clusters, const PackedInt32Array &p_indices) {
+	ERR_FAIL_COND_MSG(!mesh_owner.owns(p_mesh), "NPE cluster LOD: invalid mesh RID.");
+	npe_get_cluster()->set_dag(p_mesh, p_clusters, p_indices);
+}
+
+void MeshStorage::multimesh_gpu_cull(RID p_multimesh, const Plane *p_planes, float p_min_size_k, const RendererRD::NpeMultimeshCull::HiZInput *p_hiz, bool p_two_phase) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	if (!multimesh || !multimesh->indirect || multimesh->culled_buffer.is_null() || multimesh->command_buffer.is_null() || multimesh->buffer.is_null() || !multimesh->buffer_set) {
+		return;
+	}
+	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
+	if (!mesh || mesh->surface_count == 0) {
+		return;
+	}
+	uint32_t count = multimesh_get_instances_to_draw(p_multimesh);
+	if (count == 0) {
+		return;
+	}
+	AABB aabb = mesh_get_aabb(multimesh->mesh);
+	// NPE: keep-alive stamps (rendering/npe/gpu_cull_hiz_keep_frames > 0). Zero-initialised: no instance is "recent" at first.
+	RendererRD::NpeMultimeshCull::KeepInput keep;
+	RendererRD::NpeMultimeshCull::KeepInput *keep_ptr = nullptr;
+	const bool two_phase = p_two_phase && p_hiz != nullptr && npe_gpu_cull_hiz_two_phase; // two-phase replaces keep-alive
+	if (npe_hiz_keep_frames > 0 && !two_phase) {
+		if (multimesh->npe_keep_buffer.is_null()) {
+			Vector<uint8_t> zeros;
+			zeros.resize(sizeof(uint32_t) * (4 + multimesh->instances));
+			memset(zeros.ptrw(), 0, zeros.size());
+			multimesh->npe_keep_buffer = RD::get_singleton()->storage_buffer_create(zeros.size(), zeros);
+		}
+		keep.buffer = multimesh->npe_keep_buffer;
+		keep.frame = (uint32_t)RSG::rasterizer->get_frame_number();
+		keep.keep_frames = (uint32_t)npe_hiz_keep_frames;
+		keep_ptr = &keep;
+	}
+	RendererRD::NpeMultimeshCull::TwoPhase *two_ptr = nullptr;
+	if (two_phase) {
+		_npe_phase2_ensure(multimesh);
+		two_ptr = &multimesh->npe_p2;
+		multimesh->npe_reject_frame = RSG::rasterizer->get_frame_number();
+	}
+	npe_get_cull()->cull(multimesh->buffer, multimesh->culled_buffer, multimesh->command_buffer, p_planes, aabb.get_center(), aabb.size.length() * 0.5f, multimesh->stride_cache, count, mesh->surface_count, p_min_size_k, p_hiz, keep_ptr, two_ptr);
+}
+
+// NPE: two-phase Hi-Z. Phase-2 buffers: rejected list (count + instances), phase-2 survivors and their indirect command.
+// The command starts as a copy of the multimesh command so that the vertex counts are right; the count is reset per frame.
+void MeshStorage::_npe_phase2_ensure(MultiMesh *p_multimesh) {
+	RendererRD::NpeMultimeshCull::TwoPhase &p = p_multimesh->npe_p2;
+	if (p.rejected.is_valid()) {
+		return;
+	}
+	Mesh *mesh = mesh_owner.get_or_null(p_multimesh->mesh);
+	ERR_FAIL_NULL(mesh);
+	Vector<uint8_t> zeros;
+	zeros.resize(sizeof(uint32_t) * (p_multimesh->instances + 1));
+	memset(zeros.ptrw(), 0, zeros.size());
+	p.rejected = RD::get_singleton()->storage_buffer_create(zeros.size(), zeros);
+	p.culled2 = RD::get_singleton()->storage_buffer_create(p_multimesh->instances * p_multimesh->stride_cache * sizeof(float));
+	const uint32_t cmd_size = sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count;
+	p.cmd2 = RD::get_singleton()->storage_buffer_create(cmd_size, Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	RD::get_singleton()->buffer_copy(p_multimesh->command_buffer, p.cmd2, 0, 0, cmd_size);
+}
+
+void MeshStorage::_npe_phase2_free(MultiMesh *p_multimesh) {
+	RendererRD::NpeMultimeshCull::TwoPhase &p = p_multimesh->npe_p2;
+	if (p.rejected.is_valid()) {
+		RD::get_singleton()->free_rid(p.rejected);
+	}
+	if (p.culled2.is_valid()) {
+		RD::get_singleton()->free_rid(p.culled2);
+	}
+	if (p.cmd2.is_valid()) {
+		RD::get_singleton()->free_rid(p.cmd2);
+	}
+	if (p_multimesh->npe_p2_uniform_set.is_valid()) {
+		RD::get_singleton()->free_rid(p_multimesh->npe_p2_uniform_set);
+	}
+	p = RendererRD::NpeMultimeshCull::TwoPhase();
+	p_multimesh->npe_p2_uniform_set = RID();
+	p_multimesh->npe_p2_frame = UINT64_MAX;
+	p_multimesh->npe_reject_frame = UINT64_MAX;
+}
+
+void MeshStorage::multimesh_gpu_cull_phase2(RID p_multimesh) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	if (!multimesh || !multimesh->indirect || multimesh->npe_p2.rejected.is_null() || multimesh->buffer.is_null()) {
+		return;
+	}
+	if (multimesh->npe_reject_frame != RSG::rasterizer->get_frame_number()) {
+		return; // phase 1 did not record rejects this frame, so there is nothing to re-test
+	}
+	Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
+	if (!mesh || mesh->surface_count == 0) {
+		return;
+	}
+	uint32_t count = multimesh_get_instances_to_draw(p_multimesh);
+	if (count == 0) {
+		return;
+	}
+	npe_get_cull()->cull_phase2(multimesh->buffer, multimesh->npe_p2, multimesh->stride_cache, count, mesh->surface_count);
+	multimesh->npe_p2_frame = RSG::rasterizer->get_frame_number();
+}
+
+bool MeshStorage::multimesh_npe_phase2_ready(RID p_multimesh) const {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	return multimesh != nullptr && multimesh->npe_p2_frame == RSG::rasterizer->get_frame_number() && multimesh->npe_p2.cmd2.is_valid();
+}
+
+RID MeshStorage::multimesh_npe_phase2_command_buffer(RID p_multimesh) const {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	return multimesh ? multimesh->npe_p2.cmd2 : RID();
+}
+
+RID MeshStorage::multimesh_npe_phase2_uniform_set(RID p_multimesh, RID p_shader, uint32_t p_set) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	if (!multimesh || multimesh->npe_p2.culled2.is_null()) {
+		return RID();
+	}
+	if (multimesh->npe_p2_uniform_set.is_null()) {
+		Vector<RD::Uniform> uniforms;
+		RD::Uniform u;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		u.binding = 0;
+		u.append_id(multimesh->npe_p2.culled2);
+		uniforms.push_back(u);
+		multimesh->npe_p2_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, p_shader, p_set);
+	}
+	return multimesh->npe_p2_uniform_set;
+}
+
+// Debug only (rendering/npe/gpu_cull_hiz_two_phase_log): reads the counters back, which stalls the GPU.
+void MeshStorage::multimesh_npe_phase2_log(RID p_multimesh) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	if (!multimesh || multimesh->npe_p2.cmd2.is_null() || multimesh->command_buffer.is_null()) {
+		return;
+	}
+	Vector<uint8_t> rej = RD::get_singleton()->buffer_get_data(multimesh->npe_p2.rejected, 0, sizeof(uint32_t));
+	Vector<uint8_t> p1 = RD::get_singleton()->buffer_get_data(multimesh->command_buffer, sizeof(uint32_t), sizeof(uint32_t));
+	Vector<uint8_t> p2 = RD::get_singleton()->buffer_get_data(multimesh->npe_p2.cmd2, sizeof(uint32_t), sizeof(uint32_t));
+	uint32_t n_rej = 0, n_p1 = 0, n_p2 = 0;
+	memcpy(&n_rej, rej.ptr(), sizeof(uint32_t));
+	memcpy(&n_p1, p1.ptr(), sizeof(uint32_t));
+	memcpy(&n_p2, p2.ptr(), sizeof(uint32_t));
+	print_line(vformat("NPE2 frame=%d instances=%d phase1_visible=%d rejected=%d phase2_visible=%d", (int64_t)RSG::rasterizer->get_frame_number(), (int64_t)multimesh->instances, (int64_t)n_p1, (int64_t)n_rej, (int64_t)n_p2));
+}
+
+// NPE: LOD group support (see npe_mm_lod.glsl). State buffer = per-instance level + stats, zero-initialised.
+static RID npe_lod_create_state(uint32_t p_instances) {
+	Vector<uint8_t> zeros;
+	const int size = (p_instances + 8) * sizeof(uint32_t);
+	zeros.resize(size);
+	memset(zeros.ptrw(), 0, size);
+	return RD::get_singleton()->storage_buffer_create(zeros.size(), zeros);
+}
+
+RendererRD::NpeMultimeshLod *MeshStorage::npe_get_lod() {
+	if (!npe_lod) {
+		npe_lod = memnew(RendererRD::NpeMultimeshLod);
+	}
+	return npe_lod;
+}
+
+void MeshStorage::multimesh_set_npe_lod(RID p_multimesh, const TypedArray<RID> &p_levels, const PackedFloat32Array &p_thresholds_px, float p_hysteresis) {
+	if (!npe_gpu_lod) {
+		return; // rendering/npe/gpu_lod is off: no group is created.
+	}
+	MultiMesh *src = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL(src);
+	const int level_count = p_levels.size();
+	ERR_FAIL_COND_MSG(level_count < 2 || level_count > int(RendererRD::NpeMultimeshLod::MAX_LEVELS), "NPE LOD: a group needs 2 to 4 levels.");
+	ERR_FAIL_COND_MSG(p_thresholds_px.size() != level_count - 1, "NPE LOD: need one threshold per boundary (levels - 1).");
+
+	NpeLodGroup group;
+	for (int l = 0; l < level_count; l++) {
+		RID level = p_levels[l];
+		MultiMesh *lm = multimesh_owner.get_or_null(level);
+		ERR_FAIL_NULL_MSG(lm, "NPE LOD: a level is not a multimesh.");
+		ERR_FAIL_COND_MSG(!lm->indirect || lm->culled_buffer.is_null(), "NPE LOD: each level must be an indirect 3D multimesh created while rendering/npe/gpu_lod is on.");
+		ERR_FAIL_COND_MSG(lm->instances != src->instances, "NPE LOD: every level must have the same instance count as the source.");
+		group.levels.push_back(level);
+	}
+	for (int j = 0; j < level_count - 1; j++) {
+		ERR_FAIL_COND_MSG(j > 0 && p_thresholds_px[j] >= p_thresholds_px[j - 1], "NPE LOD: thresholds must be strictly decreasing.");
+		group.thresholds[j] = p_thresholds_px[j];
+	}
+	group.hysteresis = CLAMP(p_hysteresis, 0.0f, 0.5f);
+
+	NpeLodGroup &stored = npe_lod_groups[p_multimesh];
+	stored.levels = group.levels;
+	for (int j = 0; j < RendererRD::NpeMultimeshLod::MAX_LEVELS - 1; j++) {
+		stored.thresholds[j] = group.thresholds[j];
+	}
+	stored.hysteresis = group.hysteresis;
+	if (stored.state.is_null() || stored.state_count != uint32_t(src->instances)) {
+		if (stored.state.is_valid()) {
+			RD::get_singleton()->free_rid(stored.state);
+		}
+		stored.state = npe_lod_create_state(src->instances);
+		stored.state_count = src->instances;
+	}
+}
+
+void MeshStorage::multimesh_set_npe_lod_error(RID p_multimesh, const PackedFloat32Array &p_level_error) {
+	if (!npe_gpu_lod) {
+		return;
+	}
+	NpeLodGroup *group = npe_lod_groups.getptr(p_multimesh);
+	ERR_FAIL_NULL_MSG(group, "NPE LOD: call multimesh_set_npe_lod (the levels) before multimesh_set_npe_lod_error.");
+	ERR_FAIL_COND_MSG(p_level_error.size() != group->levels.size(), "NPE LOD: need one geometric error per level.");
+	ERR_FAIL_COND_MSG(p_level_error[0] != 0.0f, "NPE LOD: level 0 is the reference, its error must be 0.");
+	ERR_FAIL_COND_MSG(npe_gpu_lod_error_px <= 0.0f, "NPE LOD: rendering/npe/gpu_lod_error_px must be positive.");
+	for (int l = 1; l < p_level_error.size(); l++) {
+		// Strictly increasing and positive: the derived thresholds then decrease strictly, as the shader requires.
+		ERR_FAIL_COND_MSG(!(p_level_error[l] > p_level_error[l - 1]), "NPE LOD: level errors must be strictly increasing from level 0 (= 0).");
+	}
+	group->level_error.clear();
+	for (int l = 0; l < p_level_error.size(); l++) {
+		group->level_error.push_back(p_level_error[l]);
+	}
+	group->error_driven = true;
+}
+
+RID MeshStorage::multimesh_get_npe_lod_state_rd_rid(RID p_multimesh) const {
+	const NpeLodGroup *group = npe_lod_groups.getptr(p_multimesh);
+	return group ? group->state : RID();
+}
+
+void MeshStorage::npe_lod_update(const Plane *p_planes, const Vector3 &p_cam_pos, const Vector3 &p_cam_fwd, float p_pixel_scale, bool p_orthogonal) {
+	for (KeyValue<RID, NpeLodGroup> &E : npe_lod_groups) {
+		NpeLodGroup &group = E.value;
+		MultiMesh *src = multimesh_owner.get_or_null(E.key);
+		if (!src || !src->buffer_set || src->buffer.is_null() || src->instances == 0 || group.levels.is_empty()) {
+			continue;
+		}
+		RendererRD::NpeMultimeshLod::Input in;
+		bool valid = true;
+		for (int l = 0; l < group.levels.size(); l++) {
+			MultiMesh *lm = multimesh_owner.get_or_null(group.levels[l]);
+			Mesh *mesh = lm ? mesh_owner.get_or_null(lm->mesh) : nullptr;
+			if (!lm || !mesh || mesh->surface_count == 0 || lm->culled_buffer.is_null() || lm->command_buffer.is_null() || lm->instances != src->instances) {
+				valid = false; // a level was freed, reset or re-allocated: skip the group this frame
+				break;
+			}
+			in.dst[l] = lm->culled_buffer;
+			in.cmd[l] = lm->command_buffer;
+			in.surface_count[l] = mesh->surface_count;
+		}
+		if (!valid) {
+			continue;
+		}
+		if (group.state.is_null() || group.state_count != uint32_t(src->instances)) {
+			if (group.state.is_valid()) {
+				RD::get_singleton()->free_rid(group.state);
+			}
+			group.state = npe_lod_create_state(src->instances);
+			group.state_count = src->instances;
+		}
+
+		in.src = src->buffer;
+		in.stride = src->stride_cache;
+		in.count = src->instances;
+		in.state = group.state;
+		in.level_count = group.levels.size();
+		AABB aabb = mesh_get_aabb(multimesh_owner.get_or_null(group.levels[0])->mesh);
+		in.center = aabb.get_center();
+		in.radius = aabb.size.length() * 0.5f;
+		for (int i = 0; i < 6; i++) {
+			in.planes[i] = p_planes[i];
+		}
+		in.cam_pos = p_cam_pos;
+		in.cam_fwd = p_cam_fwd;
+		in.pixel_scale = p_pixel_scale;
+		in.orthogonal = p_orthogonal;
+		for (int j = 0; j < RendererRD::NpeMultimeshLod::MAX_LEVELS - 1; j++) {
+			in.thresholds[j] = group.thresholds[j];
+		}
+		if (group.error_driven) {
+			// Projected error of level l at depth d (pixels): err_l * s * pixel_scale / d. The shader's projected bounding
+			// radius is r = R * s * pixel_scale / d, so err_px = r * err_l / R. Level l is acceptable while err_px <= tol,
+			// i.e. while r <= tol * R / err_l. Threshold j (between level j and j + 1) is therefore tol * R / err[j + 1].
+			// Strictly increasing errors make the thresholds strictly decreasing.
+			for (int j = 0; j < group.levels.size() - 1; j++) {
+				in.thresholds[j] = npe_gpu_lod_error_px * in.radius / group.level_error[j + 1];
+			}
+		}
+		in.hysteresis = group.hysteresis;
+		npe_get_lod()->update(in);
+	}
 }
 
 void MeshStorage::_multimesh_enable_motion_vectors(MultiMesh *multimesh) {
@@ -1635,6 +1995,10 @@ void MeshStorage::_multimesh_enable_motion_vectors(MultiMesh *multimesh) {
 	}
 
 	multimesh->buffer = new_buffer;
+	if (multimesh->culled_buffer.is_valid()) { // NPE: culling is incompatible with the doubled motion-vector buffer.
+		RD::get_singleton()->free_rid(multimesh->culled_buffer);
+		multimesh->culled_buffer = RID();
+	}
 	multimesh->uniform_set_3d = RID(); // Cleared by dependency.
 
 	// Invalidate any references to the buffer that was released and the uniform set that was pointing to it.
@@ -1679,6 +2043,7 @@ void MeshStorage::_multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
 				RD::get_singleton()->free_rid(multimesh->command_buffer);
 			}
 
+			_npe_phase2_free(multimesh); // NPE: phase-2 command buffer has one entry per surface
 			Vector<uint8_t> newVector;
 			newVector.resize_initialized(sizeof(uint32_t) * INDIRECT_MULTIMESH_COMMAND_STRIDE * mesh->surface_count);
 
@@ -1788,6 +2153,7 @@ bool MeshStorage::_multimesh_uses_motion_vectors(MultiMesh *multimesh) {
 }
 
 void MeshStorage::_multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool p_aabb) {
+	g_npe_shadow_epoch++; // NPE: instance data changed, invalidate cached directional shadows
 	uint32_t region_index = p_index / MULTIMESH_DIRTY_REGION_SIZE;
 #ifdef DEBUG_ENABLED
 	uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, MULTIMESH_DIRTY_REGION_SIZE);
@@ -1810,6 +2176,7 @@ void MeshStorage::_multimesh_mark_dirty(MultiMesh *multimesh, int p_index, bool 
 }
 
 void MeshStorage::_multimesh_mark_all_dirty(MultiMesh *multimesh, bool p_data, bool p_aabb) {
+	g_npe_shadow_epoch++; // NPE: instance data changed, invalidate cached directional shadows
 	if (p_data) {
 		uint32_t data_cache_dirty_region_count = Math::division_round_up(multimesh->instances, MULTIMESH_DIRTY_REGION_SIZE);
 
@@ -2133,6 +2500,12 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 			RD::get_singleton()->buffer_update(multimesh->buffer, multimesh->motion_vectors_previous_offset * multimesh->stride_cache * sizeof(float), p_buffer.size() * sizeof(float), r);
 		}
 		multimesh->buffer_set = true;
+		if (multimesh->culled_buffer.is_valid() && multimesh->instances > 0) {
+			// NPE: seed the compacted copy with the full instance data. The indirect draw of the first frame can read
+			// the compacted buffer before that frame's cull has written it. Without this seed that draw sees zeros and
+			// draws nothing; with it, the first frame draws every instance (no culling for that one frame).
+			RD::get_singleton()->buffer_copy(multimesh->buffer, multimesh->culled_buffer, 0, 0, multimesh->instances * multimesh->stride_cache * sizeof(float));
+		}
 	}
 
 	if (multimesh->data_cache.size()) {

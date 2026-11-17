@@ -33,6 +33,7 @@
 #include "core/math/color.h"
 #include "core/math/transform_2d.h"
 #include "core/templates/local_vector.h"
+#include "core/variant/typed_array.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/storage/utilities.h"
@@ -160,6 +161,12 @@ public:
 
 	virtual void multimesh_set_visible_instances(RID p_multimesh, int p_visible);
 	virtual int multimesh_get_visible_instances(RID p_multimesh) const;
+
+	// NPE: GPU LOD group (rendering/npe/gpu_lod). Only the RD renderer implements these.
+	virtual void multimesh_set_npe_lod(RID p_multimesh, const TypedArray<RID> &p_levels, const PackedFloat32Array &p_thresholds_px, float p_hysteresis) {}
+	virtual void multimesh_set_npe_lod_error(RID p_multimesh, const PackedFloat32Array &p_level_error) {}
+	virtual void mesh_set_npe_cluster_dag(RID p_mesh, const PackedFloat32Array &p_clusters, const PackedInt32Array &p_indices) {}
+	virtual RID multimesh_get_npe_lod_state_rd_rid(RID p_multimesh) const { return RID(); }
 
 	virtual AABB multimesh_get_aabb(RID p_multimesh);
 

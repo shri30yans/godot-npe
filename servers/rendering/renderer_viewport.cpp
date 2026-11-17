@@ -159,7 +159,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				WARN_PRINT_ONCE("MetalFX and FSR upscaling are not supported in the Compatibility renderer. Falling back to bilinear scaling.");
 			}
 
-			if ((scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) && OS::get_singleton()->get_current_rendering_method() == "mobile") {
+			if ((scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR || scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) && OS::get_singleton()->get_current_rendering_method() == "mobile") {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 				scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 				WARN_PRINT_ONCE("MetalFX temporal and FSR upscaling are not supported in the Mobile renderer. Falling back to bilinear scaling.");
@@ -271,6 +271,11 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				// Implementation has been copied from ffxFsr2GetJitterPhaseCount.
 				// Also used for MetalFX Temporal scaling.
 				jitter_phase_count = uint32_t(8.0f * std::pow(float(target_width) / render_width, 2.0f));
+				// NPE: opt-in override of the Halton phase count (rendering/npe/tu_jitter_phases, default 0 = the FSR2 rule above).
+				const int npe_jitter_phases = GLOBAL_GET("rendering/npe/tu_jitter_phases");
+				if (npe_jitter_phases > 0) {
+					jitter_phase_count = uint32_t(npe_jitter_phases);
+				}
 			} else if (use_taa) {
 				// Default jitter count for TAA.
 				jitter_phase_count = 16;
@@ -779,7 +784,183 @@ DisplayServerEnums::WindowID RendererViewport::_get_containing_window(Viewport *
 	return DisplayServerEnums::INVALID_WINDOW_ID;
 }
 
+static double _npe_dyn_median(const double *p_values, int p_count) {
+	double tmp[16];
+	CRASH_COND(p_count <= 0 || p_count > 16);
+	for (int i = 0; i < p_count; i++) {
+		tmp[i] = p_values[i];
+	}
+	for (int i = 1; i < p_count; i++) { // insertion sort, p_count is small
+		double v = tmp[i];
+		int j = i - 1;
+		while (j >= 0 && tmp[j] > v) {
+			tmp[j + 1] = tmp[j];
+			j--;
+		}
+		tmp[j + 1] = v;
+	}
+	if (p_count % 2 == 1) {
+		return tmp[p_count / 2];
+	}
+	return (tmp[p_count / 2 - 1] + tmp[p_count / 2]) * 0.5;
+}
+
+// Adaptive controller. Same signal (frame interval, smoothed) and target as the built-in path.
+// (a) Response probe: a step down is applied, then the raw frame interval is measured over NPE_DYN_PROBE_FRAMES
+//     frames. The drop is compared with the drop predicted by the pixel-area change (cost ~ scale^2). If less than
+//     half of the predicted drop appears, the load is not resolution-bound: the scale is restored and step-downs are
+//     blocked for an exponentially growing cool-down (30, 60, 120, 240, 480 frames).
+// (b) Recovery: a step up is +0.05 when the smoothed estimate is below 0.7 x target (+0.02 otherwise, and +0.02 while
+//     an oscillation window is open). A step down within 60 frames of a step up opens that oscillation window
+//     (180 frames). Dead band 0.85 to 1.05 x target is kept as the hysteresis.
+// Min/max clamps are unchanged.
+float RendererViewport::_npe_dynamic_resolution_adaptive(double p_frame_ms) {
+	npe_dyn_frame_count++;
+	npe_dyn_ring[npe_dyn_frame_count % NPE_DYN_RING] = p_frame_ms;
+	if (npe_dyn_cooldown > 0) {
+		npe_dyn_cooldown--;
+	}
+	if (npe_dyn_fail_cooldown > 0) {
+		npe_dyn_fail_cooldown--;
+	}
+	float scale = npe_dyn_scale;
+
+	if (npe_dyn_probe_state == NPE_DYN_PROBE_SETTLE) {
+		if (--npe_dyn_probe_wait <= 0) {
+			npe_dyn_probe_state = NPE_DYN_PROBE_MEASURE;
+			npe_dyn_probe_n = 0;
+		}
+		return scale;
+	}
+	if (npe_dyn_probe_state == NPE_DYN_PROBE_MEASURE) {
+		npe_dyn_probe_ms[npe_dyn_probe_n++] = p_frame_ms;
+		if (npe_dyn_probe_n < NPE_DYN_PROBE_FRAMES) {
+			return scale;
+		}
+		npe_dyn_probe_state = NPE_DYN_PROBE_IDLE;
+		double t1 = _npe_dyn_median(npe_dyn_probe_ms, NPE_DYN_PROBE_FRAMES);
+		double s0 = npe_dyn_probe_s0;
+		double s1 = npe_dyn_probe_s1;
+		double predicted = npe_dyn_probe_t0 * (1.0 - (s1 * s1) / (s0 * s0));
+		double achieved = npe_dyn_probe_t0 - t1;
+		double ratio = predicted >= 0.5 ? achieved / predicted : 1.0; // too small a step to judge: accept
+		if (ratio >= 0.5) {
+			npe_dyn_backoff_level = 0;
+			npe_dyn_cooldown = 10;
+			if (npe_dyn_log) {
+				print_line(vformat("NPEADP n=%d event=probe_ok t0=%.3f t1=%.3f predicted=%.3f ratio=%.3f scale=%.4f", (int)npe_dyn_frame_count, npe_dyn_probe_t0, t1, predicted, ratio, s1));
+			}
+			return (float)s1;
+		}
+		npe_dyn_backoff_level = MIN(npe_dyn_backoff_level + 1, (int)NPE_DYN_BACKOFF_MAX);
+		npe_dyn_fail_cooldown = 30 << (npe_dyn_backoff_level - 1);
+		npe_dyn_cooldown = 10;
+		if (npe_dyn_log) {
+			print_line(vformat("NPEADP n=%d event=probe_fail t0=%.3f t1=%.3f predicted=%.3f ratio=%.3f level=%d cool=%d restore=%.4f", (int)npe_dyn_frame_count, npe_dyn_probe_t0, t1, predicted, ratio, npe_dyn_backoff_level, (int)npe_dyn_fail_cooldown, s0));
+		}
+		return (float)s0;
+	}
+
+	// Idle.
+	double err = npe_dyn_smooth_ms / npe_dyn_target_ms;
+	if (err > 1.05) {
+		if (npe_dyn_cooldown > 0 || npe_dyn_fail_cooldown > 0 || scale <= npe_dyn_min_scale) {
+			return scale;
+		}
+		float s1 = CLAMP(scale * (float)Math::sqrt(1.0 / err) * 0.98f, npe_dyn_min_scale, npe_dyn_max_scale);
+		if (s1 >= scale) {
+			return scale;
+		}
+		int have = MIN((int)npe_dyn_frame_count, (int)NPE_DYN_PROBE_FRAMES);
+		double recent[NPE_DYN_PROBE_FRAMES];
+		for (int i = 0; i < have; i++) {
+			recent[i] = npe_dyn_ring[(npe_dyn_frame_count - i) % NPE_DYN_RING];
+		}
+		npe_dyn_probe_t0 = _npe_dyn_median(recent, have);
+		npe_dyn_probe_s0 = scale;
+		npe_dyn_probe_s1 = s1;
+		if (npe_dyn_frame_count - npe_dyn_last_up_frame < 60) {
+			npe_dyn_osc_until = npe_dyn_frame_count + 180;
+		}
+		npe_dyn_probe_state = NPE_DYN_PROBE_SETTLE;
+		npe_dyn_probe_wait = 2;
+		if (npe_dyn_log) {
+			print_line(vformat("NPEADP n=%d event=probe_start t0=%.3f scale_from=%.4f scale_to=%.4f osc=%d", (int)npe_dyn_frame_count, npe_dyn_probe_t0, scale, s1, npe_dyn_frame_count < npe_dyn_osc_until ? 1 : 0));
+		}
+		return s1;
+	}
+	if (err < 0.85) {
+		if (npe_dyn_cooldown > 0) {
+			return scale;
+		}
+		bool osc = npe_dyn_frame_count < npe_dyn_osc_until;
+		bool clear = err < 0.7 && !osc;
+		float up = CLAMP(scale + (clear ? 0.05f : 0.02f), npe_dyn_min_scale, npe_dyn_max_scale);
+		if (up <= scale) {
+			return scale;
+		}
+		npe_dyn_cooldown = clear ? 10 : 30;
+		npe_dyn_last_up_frame = npe_dyn_frame_count;
+		return up;
+	}
+	return scale;
+}
+
+void RendererViewport::_npe_dynamic_resolution() {
+	if (!npe_dyn_loaded) {
+		npe_dyn_loaded = true;
+		npe_dyn_enabled = GLOBAL_DEF("rendering/npe/dynamic_resolution/enabled", false);
+		npe_dyn_target_ms = GLOBAL_DEF("rendering/npe/dynamic_resolution/target_ms", 16.6f);
+		npe_dyn_min_scale = GLOBAL_DEF("rendering/npe/dynamic_resolution/min_scale", 0.5f);
+		npe_dyn_max_scale = GLOBAL_DEF("rendering/npe/dynamic_resolution/max_scale", 1.0f);
+		npe_dyn_scale = npe_dyn_max_scale;
+		npe_dyn_log = GLOBAL_DEF("rendering/npe/dynamic_resolution/log", false);
+		npe_dyn_adaptive = GLOBAL_DEF("rendering/npe/dynamic_resolution/adaptive", false);
+	}
+	if (!npe_dyn_enabled) {
+		return;
+	}
+	uint64_t now = OS::get_singleton()->get_ticks_usec();
+	if (npe_dyn_last_us == 0) {
+		npe_dyn_last_us = now;
+		return;
+	}
+	double frame_ms = (now - npe_dyn_last_us) / 1000.0;
+	npe_dyn_last_us = now;
+	frame_ms = MIN(frame_ms, npe_dyn_target_ms * 2.5); // hitches (shader compiles) must not crash the resolution
+	npe_dyn_smooth_ms = npe_dyn_smooth_ms == 0.0 ? frame_ms : Math::lerp(npe_dyn_smooth_ms, frame_ms, 0.1);
+	float scale = npe_dyn_scale;
+	if (npe_dyn_adaptive) {
+		scale = _npe_dynamic_resolution_adaptive(frame_ms);
+	} else if (npe_dyn_cooldown > 0) {
+		npe_dyn_cooldown--;
+		if (npe_dyn_log) {
+			print_line(vformat("NPEDYN n=%d frame_ms=%.3f smooth=%.3f scale=%.4f", ++npe_dyn_log_counter, frame_ms, npe_dyn_smooth_ms, npe_dyn_scale));
+		}
+		return;
+	} else {
+		double err = npe_dyn_smooth_ms / npe_dyn_target_ms;
+		if (err > 1.05) {
+			scale = CLAMP(scale * (float)Math::sqrt(1.0 / err) * 0.98f, npe_dyn_min_scale, npe_dyn_max_scale); // cost ~ scale^2: step down fast
+			npe_dyn_cooldown = 10;
+		} else if (err < 0.85) {
+			scale = CLAMP(scale + 0.02f, npe_dyn_min_scale, npe_dyn_max_scale); // step up slowly
+			npe_dyn_cooldown = 30;
+		}
+	}
+	npe_dyn_scale = scale;
+	if (npe_dyn_log) {
+		print_line(vformat("NPEDYN n=%d frame_ms=%.3f smooth=%.3f scale=%.4f", ++npe_dyn_log_counter, frame_ms, npe_dyn_smooth_ms, scale));
+	}
+	for (Viewport *vp : sorted_active_viewports) {
+		if (vp->scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2) {
+			viewport_set_scaling_3d_scale(vp->self, scale);
+		}
+	}
+}
+
 void RendererViewport::draw_viewports(bool p_swap_buffers) {
+	_npe_dynamic_resolution();
 	GodotProfileZoneGroupedFirst(_profile_zone, "prepare viewports");
 	timestamp_vp_map.clear();
 
@@ -1028,8 +1209,8 @@ void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::Viewpor
 			WARN_PRINT_ONCE_ED("FSR1 3D scaling is only available when using the Forward+ renderer.");
 			return;
 		}
-		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2) {
-			WARN_PRINT_ONCE_ED("FSR2 3D scaling is only available when using the Forward+ renderer.");
+		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 && rendering_method != "mobile") { // NPE: FSR2 is supported on Mobile.
+			WARN_PRINT_ONCE_ED("FSR2 3D scaling is only available when using the Forward+ or Mobile renderer.");
 			return;
 		}
 		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) {

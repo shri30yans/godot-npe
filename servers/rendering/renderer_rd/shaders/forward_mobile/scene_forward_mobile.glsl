@@ -537,10 +537,11 @@ void vertex_shader(in vec3 vertex,
 	hvec4 diffuse_light = hvec4(0.0);
 	hvec4 specular_light = hvec4(0.0);
 
-	uint omni_light_count = sc_omni_lights(8);
+	uint omni_light_count = sc_omni_lights(16);
 	uvec2 omni_light_indices = instances.data[instance_index].omni_lights;
+	uvec2 omni_light_indices_hi = instances.data[instance_index].omni_lights_hi;
 	for (uint i = 0; i < omni_light_count; i++) {
-		uint light_index = (i > 3) ? ((omni_light_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_light_indices.x >> (i * 8)) & 0xFF);
+		uint light_index = npe_packed_light_index(omni_light_indices, omni_light_indices_hi, i);
 		if (i > 0 && light_index == 0xFF) {
 			break;
 		}
@@ -548,10 +549,11 @@ void vertex_shader(in vec3 vertex,
 		light_process_omni_vertex(light_index, vertex, view, normal, roughness, diffuse_light.rgb, specular_light.rgb);
 	}
 
-	uint spot_light_count = sc_spot_lights(8);
+	uint spot_light_count = sc_spot_lights(16);
 	uvec2 spot_light_indices = instances.data[instance_index].spot_lights;
+	uvec2 spot_light_indices_hi = instances.data[instance_index].spot_lights_hi;
 	for (uint i = 0; i < spot_light_count; i++) {
-		uint light_index = (i > 3) ? ((spot_light_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_light_indices.x >> (i * 8)) & 0xFF);
+		uint light_index = npe_packed_light_index(spot_light_indices, spot_light_indices_hi, i);
 		if (i > 0 && light_index == 0xFF) {
 			break;
 		}
@@ -2165,13 +2167,22 @@ void main() {
 	} //directional light
 
 #ifndef USE_VERTEX_LIGHTING
-	uint omni_light_count = sc_omni_lights(8);
-	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
+#ifdef NPE_CLUSTERED_LIGHTS
+	// NPE: every omni light listed for the tile under this pixel (no per-instance cap).
+	uint npe_tile_base = npe_tile_record_base(gl_FragCoord.xy);
+	uint omni_light_count = npe_tile_list_count(npe_tile_base, 0u);
 	for (uint i = 0; i < omni_light_count; i++) {
-		uint light_index = (i > 3) ? ((omni_indices.y >> ((i - 4) * 8)) & 0xFF) : ((omni_indices.x >> (i * 8)) & 0xFF);
+		uint light_index = npe_tile_list_index(npe_tile_base, 0u, i);
+#else
+	uint omni_light_count = sc_omni_lights(16);
+	uvec2 omni_indices = instances.data[draw_call.instance_index].omni_lights;
+	uvec2 omni_indices_hi = instances.data[draw_call.instance_index].omni_lights_hi;
+	for (uint i = 0; i < omni_light_count; i++) {
+		uint light_index = npe_packed_light_index(omni_indices, omni_indices_hi, i);
 		if (i > 0 && light_index == 0xFF) {
 			break;
 		}
+#endif
 
 		light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2197,13 +2208,21 @@ void main() {
 				diffuse_light, direct_specular_light);
 	}
 
-	uint spot_light_count = sc_spot_lights(8);
-	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
+#ifdef NPE_CLUSTERED_LIGHTS
+	// NPE: every spot light listed for the tile under this pixel (no per-instance cap).
+	uint spot_light_count = npe_tile_list_count(npe_tile_base, 1u);
 	for (uint i = 0; i < spot_light_count; i++) {
-		uint light_index = (i > 3) ? ((spot_indices.y >> ((i - 4) * 8)) & 0xFF) : ((spot_indices.x >> (i * 8)) & 0xFF);
+		uint light_index = npe_tile_list_index(npe_tile_base, 1u, i);
+#else
+	uint spot_light_count = sc_spot_lights(16);
+	uvec2 spot_indices = instances.data[draw_call.instance_index].spot_lights;
+	uvec2 spot_indices_hi = instances.data[draw_call.instance_index].spot_lights_hi;
+	for (uint i = 0; i < spot_light_count; i++) {
+		uint light_index = npe_packed_light_index(spot_indices, spot_indices_hi, i);
 		if (i > 0 && light_index == 0xFF) {
 			break;
 		}
+#endif
 
 		light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, hvec3(1.0),
 #ifdef LIGHT_BACKLIGHT_USED
@@ -2390,10 +2409,17 @@ void main() {
 	// These motion vectors are in NDC space (as opposed to screen space) to fit the OpenXR XR_FB_space_warp specification.
 	// https://registry.khronos.org/OpenXR/specs/1.0/html/xrspec.html#XR_FB_space_warp
 
+#ifdef MOTION_VECTORS_UV
+	// Same convention as the Forward+ renderer (jitter removed, previous minus current, half NDC scale), as expected by FSR 2 / MetalFX.
+	vec2 position_clip = (screen_position.xy / screen_position.w) - scene_data.taa_jitter;
+	vec2 prev_position_clip = (prev_screen_position.xy / prev_screen_position.w) - scene_data_block.prev_data.taa_jitter;
+	frag_color = vec4((prev_position_clip - position_clip) * 0.5, 0.0, 0.0);
+#else
 	vec3 ndc = screen_position.xyz / screen_position.w;
 	ndc.y = -ndc.y;
 	vec3 prev_ndc = prev_screen_position.xyz / prev_screen_position.w;
 	prev_ndc.y = -prev_ndc.y;
 	frag_color = vec4(ndc - prev_ndc, 0.0);
+#endif
 #endif
 }
